@@ -723,7 +723,7 @@ dependencies = [
 [[package]]
 name = "emily-client"
 version = "0.1.0"
-source = "git+https://github.com/stacks-sbtc/sbtc.git?rev=b2865dd9e63fb143c6b427c0c4a013233a52f283#b2865dd9e63fb143c6b427c0c4a013233a52f283"
+source = "git+https://github.com/stacks-sbtc/sbtc.git?rev=f805f63a1eb5baaead7ab7071b4a8232862b9496#f805f63a1eb5baaead7ab7071b4a8232862b9496"
 dependencies = [
  "reqwest",
  "serde",
@@ -2235,7 +2235,7 @@ dependencies = [
 [[package]]
 name = "sbtc"
 version = "0.1.0"
-source = "git+https://github.com/stacks-sbtc/sbtc.git?rev=b2865dd9e63fb143c6b427c0c4a013233a52f283#b2865dd9e63fb143c6b427c0c4a013233a52f283"
+source = "git+https://github.com/stacks-sbtc/sbtc.git?rev=f805f63a1eb5baaead7ab7071b4a8232862b9496#f805f63a1eb5baaead7ab7071b4a8232862b9496"
 dependencies = [
  "bitcoin",
  "clarity 0.0.1 (git+https://github.com/stacks-network/stacks-core?rev=1cba695b09690790b1220b0f5d149f70f78ddea5)",
@@ -2878,7 +2878,7 @@ dependencies = [
 [[package]]
 name = "testing-emily-client"
 version = "0.1.0"
-source = "git+https://github.com/stacks-sbtc/sbtc.git?rev=b2865dd9e63fb143c6b427c0c4a013233a52f283#b2865dd9e63fb143c6b427c0c4a013233a52f283"
+source = "git+https://github.com/stacks-sbtc/sbtc.git?rev=f805f63a1eb5baaead7ab7071b4a8232862b9496#f805f63a1eb5baaead7ab7071b4a8232862b9496"
 dependencies = [
  "reqwest",
  "serde",

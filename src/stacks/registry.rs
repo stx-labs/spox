@@ -16,6 +16,7 @@ use crate::stacks::clarity::ClarityTuple;
 use crate::stacks::node::StacksClient;
 use crate::storage::model::MonitoredDeposit;
 use crate::storage::model::MonitoredDepositSource;
+use crate::storage::model::VersionedDepositScriptInputs;
 
 /// Maximum number of registered addresses that can be fetched in a single call
 pub const GET_ADDRESSES_MAX_IDS: u32 = 400;
@@ -156,6 +157,15 @@ impl TryFrom<Value> for RawRegisteredDeposit {
     }
 }
 
+/// Convert a registry entry into a monitored deposit.
+///
+/// # Notes
+///
+/// The registry contract only stores the deposit and reclaim scripts,
+/// which is enough for v1 deposit scripts. v2 deposit scripts only commit
+/// to a hash of the recipient and max fee, so we cannot recover those
+/// values from the scripts alone, and we parse every registry entry as a
+/// v1 deposit.
 impl TryFrom<RawRegisteredDeposit> for MonitoredDeposit {
     type Error = Error;
     fn try_from(deposit: RawRegisteredDeposit) -> Result<Self, Self::Error> {
@@ -163,8 +173,9 @@ impl TryFrom<RawRegisteredDeposit> for MonitoredDeposit {
             return Err(Error::MissingAddressScripts);
         };
 
+        let deposit_script = ScriptBuf::from_bytes(address.deposit_script);
         let deposit_script_inputs =
-            DepositScriptInputs::parse(&ScriptBuf::from_bytes(address.deposit_script))?;
+            VersionedDepositScriptInputs::V1(DepositScriptInputs::parse(&deposit_script)?);
         let reclaim_script_inputs =
             ReclaimScriptInputs::parse(&ScriptBuf::from_bytes(address.reclaim_script))?;
 
@@ -272,14 +283,14 @@ mod tests {
             PublicKey::from_private_key(SECP256K1, &PrivateKey::generate(NetworkKind::Test)).into();
         let deposit = MonitoredDeposit {
             source: MonitoredDepositSource::Registry(123),
-            deposit_script_inputs: DepositScriptInputs {
+            deposit_script_inputs: VersionedDepositScriptInputs::V1(DepositScriptInputs {
                 signers_public_key,
                 recipient: crate::storage::model::as_principal_data(
                     &PrincipalData::parse("ST2FQWJMF9CGPW34ZWK8FEPNK072NEV1VKRNBBMJ9").unwrap(),
                 )
                 .unwrap(),
                 max_fee: 456,
-            },
+            }),
             reclaim_script_inputs: ReclaimScriptInputs::try_new(
                 987,
                 ScriptBuf::from_hex("7551").unwrap(), // OP_DROP OP_TRUE

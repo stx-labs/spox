@@ -85,13 +85,17 @@ where
     QualifiedContractIdentifier::parse(&literal).map_err(serde::de::Error::custom)
 }
 
-/// Parse the string into a XOnlyPublicKey
-pub fn xonly_deserializer<'de, D>(des: D) -> Result<XOnlyPublicKey, D::Error>
+/// Parse an optional string into a XOnlyPublicKey
+pub fn xonly_deserializer_option<'de, D>(des: D) -> Result<Option<XOnlyPublicKey>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let literal = <String>::deserialize(des)?;
-    secp256k1::XOnlyPublicKey::from_str(&literal).map_err(serde::de::Error::custom)
+    let Some(literal) = <Option<String>>::deserialize(des)? else {
+        return Ok(None);
+    };
+    secp256k1::XOnlyPublicKey::from_str(&literal)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 /// Parse the string into a ScriptBuf
