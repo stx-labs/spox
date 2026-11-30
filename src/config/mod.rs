@@ -1,4 +1,5 @@
 //! sPoX Configuration
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::SystemTime;
@@ -13,6 +14,8 @@ use clarity::vm::types::QualifiedContractIdentifier;
 use config::Config;
 use config::Environment;
 use config::File;
+use sbtc::SignerKeySet;
+use secp256k1::PublicKey;
 use secp256k1::SecretKey;
 use serde::Deserialize;
 use url::Url;
@@ -25,7 +28,7 @@ use crate::config::serialization::principal_deserializer;
 use crate::config::serialization::script_deserializer;
 use crate::config::serialization::stacks_address_deserializer;
 use crate::config::serialization::url_deserializer;
-use crate::config::serialization::xonly_deserializer;
+use crate::config::serialization::xonly_deserializer_option;
 
 pub mod error;
 mod serialization;
@@ -33,22 +36,123 @@ mod serialization;
 /// Config environment variables prefix
 pub const CONFIG_PREFIX: &str = "SPOX";
 
-/// A monitored deposit config
+/// A monitored deposit config.
+///
+/// We deserialize this from a [`RawMonitoredDepositConfig`] so that each
+/// `[deposit.<alias>]` stanza is validated as either a v1 or a v2 deposit
+/// when the config is loaded.
 #[derive(Deserialize, Clone, Debug)]
+#[serde(try_from = "RawMonitoredDepositConfig")]
 pub struct MonitoredDepositConfig {
-    /// The signers xonly aggregate key
-    #[serde(deserialize_with = "xonly_deserializer")]
-    pub signers_xonly: XOnlyPublicKey,
+    /// The sBTC signers' keys that lock the deposit. This also determines
+    /// the version of the deposit script.
+    pub signers: DepositSigners,
     /// The deposit recipient
-    #[serde(deserialize_with = "principal_deserializer")]
     pub recipient: PrincipalData,
     /// The deposit max fee
     pub max_fee: u64,
     /// The reclaim lock time
     pub lock_time: u32,
     /// The free portion of the reclaim script (after the `<lockTime> OP_CSV` prefix)
-    #[serde(deserialize_with = "script_deserializer")]
     pub reclaim_script: ScriptBuf,
+}
+
+/// The sBTC signers' keys that lock a monitored deposit.
+#[derive(Clone, Debug)]
+pub enum DepositSigners {
+    /// The deposit uses a v1 deposit script.
+    V1 {
+        /// The signers' x-only aggregate public key.
+        signers_xonly: XOnlyPublicKey,
+    },
+    /// The deposit uses a v2 deposit script.
+    V2 {
+        /// The signers' signing keys and signature threshold. The signing
+        /// keys are derived from the signer public keys in the config.
+        signer_key_set: SignerKeySet,
+    },
+}
+
+/// A `[deposit.<alias>]` stanza as written in the config.
+///
+/// A v1 deposit sets `signers_xonly`, while a v2 deposit sets both
+/// `signer_public_keys` and `signatures_required`. We deserialize into
+/// this flat struct instead of an untagged enum because untagged enums
+/// lose the `config` crate's string-to-integer coercion, which would break
+/// numeric environment variable overrides.
+#[derive(Deserialize)]
+struct RawMonitoredDepositConfig {
+    /// The signers' x-only aggregate public key, for v1 deposits.
+    #[serde(default, deserialize_with = "xonly_deserializer_option")]
+    signers_xonly: Option<XOnlyPublicKey>,
+    /// The signers' configured public keys, for v2 deposits. These are the
+    /// compressed public keys in the sBTC registry's signer set, not the
+    /// derived signing keys.
+    signer_public_keys: Option<Vec<PublicKey>>,
+    /// The number of signatures required to spend the deposit, for v2
+    /// deposits.
+    signatures_required: Option<u16>,
+    /// The deposit recipient
+    #[serde(deserialize_with = "principal_deserializer")]
+    recipient: PrincipalData,
+    /// The deposit max fee
+    max_fee: u64,
+    /// The reclaim lock time
+    lock_time: u32,
+    /// The free portion of the reclaim script (after the `<lockTime> OP_CSV` prefix)
+    #[serde(deserialize_with = "script_deserializer")]
+    reclaim_script: ScriptBuf,
+}
+
+impl TryFrom<RawMonitoredDepositConfig> for MonitoredDepositConfig {
+    type Error = SpoxConfigError;
+
+    fn try_from(value: RawMonitoredDepositConfig) -> Result<Self, Self::Error> {
+        let signer_fields = (
+            value.signers_xonly,
+            value.signer_public_keys,
+            value.signatures_required,
+        );
+        let signers = match signer_fields {
+            (Some(signers_xonly), None, None) => DepositSigners::V1 { signers_xonly },
+            (None, Some(public_keys), Some(signatures_required)) => {
+                let signer_key_set = derive_signer_key_set(public_keys, signatures_required)?;
+                DepositSigners::V2 { signer_key_set }
+            }
+            _ => return Err(SpoxConfigError::InvalidDepositSigners),
+        };
+
+        Ok(Self {
+            signers,
+            recipient: value.recipient,
+            max_fee: value.max_fee,
+            lock_time: value.lock_time,
+            reclaim_script: value.reclaim_script,
+        })
+    }
+}
+
+/// Derive the v2 signer key set from the signers' configured public keys.
+///
+/// # Notes
+///
+/// [`SignerKeySet::derive`] collects the keys into a set, so it silently
+/// drops duplicates. We reject duplicates here instead, since a duplicated
+/// key in the config is a mistake that would quietly change the meaning
+/// of `signatures_required`.
+fn derive_signer_key_set(
+    public_keys: Vec<PublicKey>,
+    signatures_required: u16,
+) -> Result<SignerKeySet, SpoxConfigError> {
+    let mut unique_keys = BTreeSet::new();
+    for public_key in &public_keys {
+        if !unique_keys.insert(public_key) {
+            return Err(SpoxConfigError::DuplicateSignerPublicKey(*public_key));
+        }
+    }
+
+    SignerKeySet::derive(public_keys, signatures_required)
+        .map_err(SpoxConfigError::InvalidSignerKeySet)
 }
 
 /// Top-level configuration
@@ -208,6 +312,9 @@ impl BitcoinCoreWalletConfig {
 mod tests {
     use std::time::Duration;
 
+    use config::ConfigError;
+    use config::FileFormat;
+    use secp256k1::SECP256K1;
     use test_case::test_case;
 
     use super::*;
@@ -244,6 +351,10 @@ mod tests {
         let stacks = settings.stacks.as_ref().unwrap();
         assert_eq!(stacks.rpc_endpoint, parse_url("http://127.0.0.1:20443"));
         assert_eq!(stacks.auth_token, "12345");
+
+        // The demo deposit in the default config is a v1 deposit.
+        let demo = settings.deposit.get("demo").unwrap();
+        std::assert_matches!(demo.signers, DepositSigners::V1 { .. });
     }
 
     #[test]
@@ -397,5 +508,196 @@ mod tests {
             "ST2SBXRBJJTH7GV5J93HJ62W2NRRQ46XYBK92Y039.reward-claims"
         );
         assert!(settings.stacks.is_some());
+    }
+
+    /// The fields of a `[deposit.<alias>]` stanza that don't depend on the
+    /// deposit script version.
+    const DEPOSIT_COMMON_FIELDS: &str = r#"
+        recipient = "ST2FQWJMF9CGPW34ZWK8FEPNK072NEV1VKRNBBMJ9"
+        max_fee = 5000
+        lock_time = 100
+        reclaim_script = "7551"
+    "#;
+
+    /// Deserialize a single `[deposit.<alias>]` stanza from TOML, going
+    /// through the same serde path as the full config.
+    fn parse_deposit_config(toml: &str) -> Result<MonitoredDepositConfig, ConfigError> {
+        let toml = format!("{toml}\n{DEPOSIT_COMMON_FIELDS}");
+        Config::builder()
+            .add_source(File::from_str(&toml, FileFormat::Toml))
+            .build()?
+            .try_deserialize()
+    }
+
+    /// Return a deterministic compressed public key for tests.
+    fn signer_public_key(seed: u8) -> PublicKey {
+        let secret_key = SecretKey::from_slice(&[seed; 32]).unwrap();
+        PublicKey::from_secret_key(SECP256K1, &secret_key)
+    }
+
+    /// Return a raw deposit config with the given signer fields, and valid
+    /// values for everything else.
+    fn raw_deposit_config(
+        signers_xonly: Option<XOnlyPublicKey>,
+        signer_public_keys: Option<Vec<PublicKey>>,
+        signatures_required: Option<u16>,
+    ) -> RawMonitoredDepositConfig {
+        RawMonitoredDepositConfig {
+            signers_xonly,
+            signer_public_keys,
+            signatures_required,
+            recipient: PrincipalData::parse("ST2FQWJMF9CGPW34ZWK8FEPNK072NEV1VKRNBBMJ9").unwrap(),
+            max_fee: 5000,
+            lock_time: 100,
+            reclaim_script: ScriptBuf::from_hex("7551").unwrap(),
+        }
+    }
+
+    /// Check that a deposit stanza with `signers_xonly` loads as a v1
+    /// deposit, so existing configs keep working.
+    #[test]
+    fn v1_deposit_stanza_loads() {
+        let signers_xonly = signer_public_key(1).x_only_public_key().0;
+        let toml = format!(r#"signers_xonly = "{signers_xonly}""#);
+
+        let config = parse_deposit_config(&toml).unwrap();
+
+        let DepositSigners::V1 { signers_xonly: actual } = config.signers else {
+            panic!("expected a v1 deposit, got {:?}", config.signers);
+        };
+        assert_eq!(actual, signers_xonly);
+        assert_eq!(config.max_fee, 5000);
+        assert_eq!(config.lock_time, 100);
+    }
+
+    /// Check that a deposit stanza with `signer_public_keys` and
+    /// `signatures_required` loads as a v2 deposit, and that the key set
+    /// uses the derived signing keys rather than the configured keys.
+    #[test]
+    fn v2_deposit_stanza_loads() {
+        let public_keys = [
+            signer_public_key(1),
+            signer_public_key(2),
+            signer_public_key(3),
+        ];
+        let toml = format!(
+            r#"
+            signer_public_keys = ["{}", "{}", "{}"]
+            signatures_required = 2
+            "#,
+            public_keys[0], public_keys[1], public_keys[2],
+        );
+
+        let config = parse_deposit_config(&toml).unwrap();
+
+        let DepositSigners::V2 { signer_key_set } = config.signers else {
+            panic!("expected a v2 deposit, got {:?}", config.signers);
+        };
+        let expected_key_set = SignerKeySet::derive(public_keys, 2).unwrap();
+        assert_eq!(signer_key_set, expected_key_set);
+
+        // The derived signing keys are not the configured keys.
+        let configured_xonly_keys: BTreeSet<XOnlyPublicKey> = public_keys
+            .iter()
+            .map(|key| key.x_only_public_key().0)
+            .collect();
+        assert!(
+            signer_key_set
+                .public_keys()
+                .is_disjoint(&configured_xonly_keys)
+        );
+        assert_eq!(config.max_fee, 5000);
+        assert_eq!(config.lock_time, 100);
+    }
+
+    /// Check that an invalid set of signer fields in a deposit stanza
+    /// fails to load the config, and that it fails because of our
+    /// validation.
+    #[test]
+    fn invalid_deposit_stanza_fails_to_load() {
+        let public_key = signer_public_key(1);
+        let toml = format!(
+            r#"
+            signers_xonly = "{}"
+            signer_public_keys = ["{public_key}"]
+            signatures_required = 1
+            "#,
+            public_key.x_only_public_key().0,
+        );
+
+        let error = parse_deposit_config(&toml).unwrap_err();
+
+        let expected_message = SpoxConfigError::InvalidDepositSigners.to_string();
+        assert!(error.to_string().contains(&expected_message), "{error}");
+    }
+
+    /// Check that we reject every combination of signer fields other than
+    /// exactly the v1 field or exactly both v2 fields.
+    #[test_case(true, true, true; "v1 and v2 fields")]
+    #[test_case(true, true, false; "v1 field and v2 keys")]
+    #[test_case(true, false, true; "v1 field and v2 threshold")]
+    #[test_case(false, true, false; "v2 keys without threshold")]
+    #[test_case(false, false, true; "v2 threshold without keys")]
+    #[test_case(false, false, false; "no signer fields")]
+    fn mismatched_deposit_signer_fields_are_rejected(
+        has_signers_xonly: bool,
+        has_signer_public_keys: bool,
+        has_signatures_required: bool,
+    ) {
+        let public_key = signer_public_key(1);
+        let raw = raw_deposit_config(
+            has_signers_xonly.then(|| public_key.x_only_public_key().0),
+            has_signer_public_keys.then(|| vec![public_key]),
+            has_signatures_required.then_some(1),
+        );
+
+        let result = MonitoredDepositConfig::try_from(raw);
+
+        std::assert_matches!(result, Err(SpoxConfigError::InvalidDepositSigners));
+    }
+
+    /// Check that we reject a v2 deposit that lists the same signer public
+    /// key twice, even though the remaining keys would satisfy the
+    /// threshold after deduplication.
+    #[test]
+    fn duplicate_signer_public_keys_are_rejected() {
+        let duplicate = signer_public_key(1);
+        let public_keys = vec![duplicate, signer_public_key(2), duplicate];
+
+        // Without our check, these keys would quietly become a 2-of-2.
+        SignerKeySet::derive(public_keys.clone(), 2).unwrap();
+
+        let raw = raw_deposit_config(None, Some(public_keys), Some(2));
+        let result = MonitoredDepositConfig::try_from(raw);
+
+        std::assert_matches!(
+            result,
+            Err(SpoxConfigError::DuplicateSignerPublicKey(key)) if key == duplicate
+        );
+    }
+
+    /// Check both sides of the bounds on the v2 signer key set: the
+    /// threshold is between 1 and the number of keys, and there are at
+    /// most `sbtc::MAX_SIGNERS` keys.
+    #[test_case(3, 0, false; "zero threshold")]
+    #[test_case(3, 1, true; "threshold of one")]
+    #[test_case(3, 3, true; "threshold equal to key count")]
+    #[test_case(3, 4, false; "threshold above key count")]
+    #[test_case(0, 1, false; "no keys")]
+    #[test_case(sbtc::MAX_SIGNERS as u8, 1, true; "max signers")]
+    #[test_case(sbtc::MAX_SIGNERS as u8 + 1, 1, false; "too many signers")]
+    fn v2_signer_key_set_bounds(key_count: u8, signatures_required: u16, is_valid: bool) {
+        // Seeds start at 1 because the all-zero secret key is invalid.
+        let public_keys: Vec<PublicKey> = (1..=key_count).map(signer_public_key).collect();
+        let raw = raw_deposit_config(None, Some(public_keys), Some(signatures_required));
+
+        let result = MonitoredDepositConfig::try_from(raw);
+
+        if is_valid {
+            let config = result.unwrap();
+            std::assert_matches!(config.signers, DepositSigners::V2 { .. });
+        } else {
+            std::assert_matches!(result, Err(SpoxConfigError::InvalidSignerKeySet(_)));
+        }
     }
 }

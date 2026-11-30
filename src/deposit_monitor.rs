@@ -7,6 +7,9 @@ use std::str::FromStr as _;
 use bitcoin::BlockHash;
 use bitcoin::ScriptBuf;
 use bitcoin::Txid;
+use bitcoin::hex::DisplayHex as _;
+use clarity::codec::StacksMessageCodec as _;
+use clarity::vm::types::PrincipalData;
 use emily_client::apis::deposit_api;
 use emily_client::models::CreateDepositRequestBody;
 use lru::LruCache;
@@ -19,6 +22,9 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::stacks::registry::GET_ADDRESSES_MAX_IDS;
 use crate::storage::Storage as _;
+use crate::storage::model::MonitoredDeposit;
+use crate::storage::model::VersionedDepositScriptInputs;
+use crate::storage::model::as_principal_data;
 
 /// Deposit monitor
 pub struct DepositMonitor {
@@ -76,19 +82,7 @@ impl DepositMonitor {
             })?
             .clone();
 
-        Ok(CreateDepositRequestBody {
-            bitcoin_tx_output_index: utxo.vout,
-            bitcoin_txid: utxo.txid.to_string(),
-            deposit_script: monitored_deposit
-                .deposit_script_inputs
-                .deposit_script()
-                .to_hex_string(),
-            reclaim_script: monitored_deposit
-                .reclaim_script_inputs
-                .reclaim_script()
-                .to_hex_string(),
-            transaction_hex: tx_hex,
-        })
+        create_deposit_request_body(&monitored_deposit, utxo, tx_hex)
     }
 
     fn get_utxos(
@@ -211,6 +205,48 @@ impl DepositMonitor {
     }
 }
 
+/// Construct the request body for creating the deposit in `utxo` in
+/// Emily.
+///
+/// v1 deposit scripts encode the recipient and max fee in the script
+/// itself, so we leave those fields unset and Emily ignores them. v2
+/// deposit scripts only commit to a hash of those values, so Emily needs
+/// them alongside the deposit script. The recipient is hex-encoded using
+/// its Stacks consensus serialization.
+fn create_deposit_request_body(
+    monitored_deposit: &MonitoredDeposit,
+    utxo: &Utxo,
+    transaction_hex: String,
+) -> Result<CreateDepositRequestBody, Error> {
+    let (recipient, max_fee) = match &monitored_deposit.deposit_script_inputs {
+        VersionedDepositScriptInputs::V1(_) => (None, None),
+        VersionedDepositScriptInputs::V2(inputs) => {
+            // The sbtc crate uses a different version of the clarity
+            // crate, so we convert the recipient to our version before
+            // serializing it.
+            let recipient: PrincipalData = as_principal_data(&inputs.recipient)?;
+            let recipient_hex = recipient.serialize_to_vec().to_lower_hex_string();
+            (Some(Some(recipient_hex)), Some(Some(inputs.max_fee)))
+        }
+    };
+
+    Ok(CreateDepositRequestBody {
+        bitcoin_tx_output_index: utxo.vout,
+        bitcoin_txid: utxo.txid.to_string(),
+        deposit_script: monitored_deposit
+            .deposit_script_inputs
+            .deposit_script()
+            .to_hex_string(),
+        max_fee,
+        recipient,
+        reclaim_script: monitored_deposit
+            .reclaim_script_inputs
+            .reclaim_script()
+            .to_hex_string(),
+        transaction_hex,
+    })
+}
+
 /// The loop for processing monitored deposits whenever a new Bitcoin block
 /// is detected.
 pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, context: Context) {
@@ -330,4 +366,125 @@ async fn fetch_and_create_deposits(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::Amount;
+    use bitcoin::OutPoint;
+    use bitcoin::Transaction;
+    use bitcoin::TxIn;
+    use bitcoin::TxOut;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hex::FromHex as _;
+    use sbtc::SignerKeySet;
+    use sbtc::deposits::CreateDepositRequest;
+    use sbtc::deposits::DepositScriptVersion;
+    use secp256k1::PublicKey;
+    use secp256k1::SECP256K1;
+    use secp256k1::SecretKey;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::config::DepositSigners;
+    use crate::config::MonitoredDepositConfig;
+
+    /// Return a deterministic compressed public key for tests.
+    fn signer_public_key(seed: u8) -> PublicKey {
+        let secret_key = SecretKey::from_slice(&[seed; 32]).unwrap();
+        PublicKey::from_secret_key(SECP256K1, &secret_key)
+    }
+
+    /// Check that the request body we send to Emily passes the same
+    /// validation that Emily and the signers run, for both deposit script
+    /// versions, and that only v2 requests carry the recipient and max fee.
+    #[test_case(DepositScriptVersion::V1; "v1")]
+    #[test_case(DepositScriptVersion::V2; "v2")]
+    fn deposit_request_body_passes_sbtc_validation(version: DepositScriptVersion) {
+        let signers = match version {
+            DepositScriptVersion::V1 => DepositSigners::V1 {
+                signers_xonly: signer_public_key(1).x_only_public_key().0,
+            },
+            DepositScriptVersion::V2 => {
+                let public_keys = [
+                    signer_public_key(1),
+                    signer_public_key(2),
+                    signer_public_key(3),
+                ];
+                DepositSigners::V2 {
+                    signer_key_set: SignerKeySet::derive(public_keys, 2).unwrap(),
+                }
+            }
+        };
+        let recipient = PrincipalData::parse("ST2FQWJMF9CGPW34ZWK8FEPNK072NEV1VKRNBBMJ9").unwrap();
+        let config = MonitoredDepositConfig {
+            signers,
+            recipient: recipient.clone(),
+            max_fee: 5000,
+            lock_time: 100,
+            reclaim_script: ScriptBuf::from_hex("7551").unwrap(), // OP_DROP OP_TRUE
+        };
+        let monitored_deposit =
+            MonitoredDeposit::try_from((&"alias".to_string(), &config)).unwrap();
+
+        // The input doesn't matter for validation, but a transaction with
+        // no inputs has an ambiguous serialization.
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: monitored_deposit.to_script_pubkey(),
+            }],
+        };
+        let utxo = Utxo {
+            txid: tx.compute_txid(),
+            vout: 0,
+            script_pub_key: monitored_deposit.to_script_pubkey(),
+            amount: Amount::from_sat(100_000),
+            block_height: 100,
+        };
+
+        let body =
+            create_deposit_request_body(&monitored_deposit, &utxo, serialize_hex(&tx)).unwrap();
+
+        match version {
+            DepositScriptVersion::V1 => {
+                assert_eq!(body.recipient, None);
+                assert_eq!(body.max_fee, None);
+            }
+            DepositScriptVersion::V2 => {
+                std::assert_matches!(body.recipient, Some(Some(_)));
+                assert_eq!(body.max_fee, Some(Some(5000)));
+            }
+        }
+
+        // Now decode the body the way Emily does: the recipient is the
+        // hex-encoded consensus serialization of the principal.
+        let maybe_recipient = body.recipient.flatten().map(|recipient_hex| {
+            let bytes = Vec::<u8>::from_hex(&recipient_hex).unwrap();
+            let recipient = PrincipalData::consensus_deserialize(&mut bytes.as_slice()).unwrap();
+            as_principal_data(&recipient).unwrap()
+        });
+        let request = CreateDepositRequest {
+            outpoint: OutPoint::new(
+                Txid::from_str(&body.bitcoin_txid).unwrap(),
+                body.bitcoin_tx_output_index,
+            ),
+            reclaim_script: ScriptBuf::from_hex(&body.reclaim_script).unwrap(),
+            deposit_script: ScriptBuf::from_hex(&body.deposit_script).unwrap(),
+            recipient: maybe_recipient,
+            max_fee: body.max_fee.flatten(),
+        };
+
+        let deposit_info = request.validate_tx(&tx, false).unwrap();
+
+        let actual_recipient: PrincipalData = as_principal_data(&deposit_info.recipient).unwrap();
+        assert_eq!(deposit_info.version(), version);
+        assert_eq!(actual_recipient, recipient);
+        assert_eq!(deposit_info.max_fee, 5000);
+        assert_eq!(deposit_info.outpoint, OutPoint::new(utxo.txid, utxo.vout));
+        assert_eq!(deposit_info.amount, 100_000);
+    }
 }

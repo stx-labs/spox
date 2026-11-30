@@ -7,7 +7,7 @@ informs Emily about them so the sBTC signers can then process them.
 Bitcoin.
 
 To mint sBTC, a user submits a Bitcoin transaction whose details the sBTC signers need to verify the deposit.
-Those details are compactly encoded within the deposit transaction itself, and must be relayed via the
+The transaction commits to those details, which must be relayed via the
 [Emily API](https://docs.stacks.co/concepts/sbtc/emily) before the signers can process a deposit.
 
 The `spox` application uses the deposit-transaction data in its configuration file and/or an on-chain registry
@@ -40,9 +40,9 @@ To monitor the deposit addresses, `spox` can either use the `scantxoutset` RPC o
 The default config uses a wallet; note that you shouldn't create the wallet on the node, `spox` will manage it.
 The wallet can then be removed by deleting the wallet directory under Bitcoin Core's `wallets/` folder.
 
-### Get signers xonly public key
+### Get the v1 signers' aggregate public key
 
-When configuring a deposit, you must specify the sBTC signers' public key using the `signers_xonly` field in the config.
+When configuring a v1 deposit, set `signers_xonly` to the sBTC signers' x-only aggregate public key.
 This key changes over time after sBTC key rotations. To fetch the current key, fill the `stacks` stanza with the Stacks
 endpoint and deployer address (for Stacks mainnet, see https://github.com/stacks-sbtc/sbtc/blob/58669393deadfa2b786c34f7a575cdc3fcb58d0a/docker/mainnet/sbtc-signer/signer-config.toml.in#L109).
 
@@ -52,6 +52,24 @@ Then you can run:
 ```
 to get the latest key from the sBTC registry smart contract. The config file will be searched for in the current working
 directory, but it's also possible to specify an absolute path.
+
+### v1 and v2 deposits
+
+A deposit with `signers_xonly` uses a v1 deposit script, which is locked by the signers' aggregate key.
+
+For a configured v2 deposit, replace `signers_xonly` with
+`signer_public_keys`, the signers' compressed public keys as listed in the
+sBTC registry, and `signatures_required`, the number of signatures needed
+to spend the deposit from the registry. `spox` derives the signing keys
+from these public keys and uses them to lock the deposit script. See
+`src/config/default.toml` for an example.
+
+Both versions use `recipient` and `max_fee` from the deposit config. A v1
+script encodes these values directly; a v2 script commits to their hash, so
+`spox` also includes them in the request to Emily.
+
+The on-chain address registry supports only v1 deposits, since it does not
+store the recipient and max fee needed to submit a v2 deposit to Emily.
 
 ### Get a deposit address
 
@@ -63,7 +81,7 @@ to get the bitcoin address for each configured deposit.
 
 ### Using an on-chain registry
 
-In addition to listing deposits in the config file, `spox` can watch deposit addresses
+In addition to listing deposits in the config file, `spox` can watch v1 deposit addresses
 registered in an on-chain smart contract (see [contracts/contracts/registry.clar](contracts/contracts/registry.clar)).
 
 Set `registry_contract` in the config to the qualified contract identifier
