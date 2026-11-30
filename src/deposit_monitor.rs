@@ -18,8 +18,11 @@ use tokio::sync::mpsc;
 use crate::bitcoin::BlockRef;
 use crate::bitcoin::Utxo;
 use crate::bitcoin::wallet::import_descriptors;
+use crate::config::Settings;
 use crate::context::Context;
 use crate::error::Error;
+use crate::pox_payouts::PoxPayoutWatcher;
+use crate::stacks::node::StacksClient;
 use crate::stacks::registry::GET_ADDRESSES_MAX_IDS;
 use crate::storage::Storage as _;
 use crate::storage::model::MonitoredDeposit;
@@ -249,12 +252,35 @@ fn create_deposit_request_body(
 
 /// The loop for processing monitored deposits whenever a new Bitcoin block
 /// is detected.
+///
+/// If `watch_pox_payouts` is enabled, we also update the monitored PoX
+/// payout deposits on every block.
 pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, context: Context) {
     let mut deposit_monitor = DepositMonitor::new(context.clone());
 
+    let mut maybe_pox_payout_watcher = None;
+
     while let Some(chain_tip) = rx.recv().await {
+        if context.settings().watch_pox_payouts && maybe_pox_payout_watcher.is_none() {
+            maybe_pox_payout_watcher = new_pox_payout_watcher(context.settings())
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(
+                        %error,
+                        "failed to set up watching for PoX payouts; not watching for them"
+                    );
+                })
+                .ok();
+        }
+
         if let Err(error) = update_from_registry(&context).await {
             tracing::warn!(%error, "error updating from address registry");
+        }
+
+        if let Some(pox_payout_watcher) = maybe_pox_payout_watcher.as_mut()
+            && let Err(error) = pox_payout_watcher.update(&context.storage()).await
+        {
+            tracing::warn!(%error, "error updating the PoX payout deposits");
         }
 
         if let Err(error) = update_wallet(&context) {
@@ -267,6 +293,15 @@ pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, contex
             tracing::warn!(%error, "error processing pending deposits");
         }
     }
+}
+
+/// Create the watcher for PoX payouts that uses the Stacks node in the
+/// config. This fails if the auth token is invalid, or if the node is
+/// unreachable or does not know about PoX-5.
+async fn new_pox_payout_watcher(settings: &Settings) -> Result<PoxPayoutWatcher, Error> {
+    let client = StacksClient::try_from(settings)?;
+    let pox_info = client.get_pox_info().await?;
+    PoxPayoutWatcher::new(client, &pox_info)
 }
 
 async fn update_from_registry(context: &Context) -> Result<(), Error> {
@@ -486,5 +521,52 @@ mod tests {
         assert_eq!(deposit_info.max_fee, 5000);
         assert_eq!(deposit_info.outpoint, OutPoint::new(utxo.txid, utxo.vout));
         assert_eq!(deposit_info.amount, 100_000);
+    }
+
+    /// Check that an auth token that we cannot send to the Stacks node is
+    /// an error when creating the PoX payout watcher.
+    #[tokio::test]
+    async fn new_pox_payout_watcher_rejects_an_invalid_auth_token() {
+        crate::testing::clear_env();
+        let mut settings = Settings::new_from_default_config().unwrap();
+        settings.stacks.as_mut().unwrap().auth_token = "not\na header value".to_string();
+
+        let result = new_pox_payout_watcher(&settings).await;
+
+        std::assert_matches!(result, Err(Error::InvalidStacksAuthToken(_)));
+    }
+
+    /// Check that we create a PoX payout watcher when the Stacks node
+    /// knows about PoX-5.
+    #[tokio::test]
+    async fn new_pox_payout_watcher_reads_pox_5_from_the_node() {
+        let mut server = mockito::Server::new_async().await;
+        let body = serde_json::json!({
+            "first_burnchain_block_height": 0,
+            "reward_cycle_length": 10,
+            "prepare_phase_block_length": 3,
+            "current_cycle": { "id": 5 },
+            "epochs": [{ "epoch_id": "Epoch40", "start_height": 0 }],
+            "pox_5_sbtc_registry_contract": "ST000000000000000000002AMW42H.sbtc-registry",
+            "contract_versions": [{
+                "contract_id": "ST000000000000000000002AMW42H.pox-5",
+                "activation_burnchain_block_height": 41,
+                "first_reward_cycle_id": 5,
+            }],
+        });
+        let pox_mock = server
+            .mock("GET", "/v2/pox")
+            .with_body(body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        crate::testing::clear_env();
+        let mut settings = Settings::new_from_default_config().unwrap();
+        settings.stacks.as_mut().unwrap().rpc_endpoint = server.url().parse().unwrap();
+
+        new_pox_payout_watcher(&settings).await.unwrap();
+
+        pox_mock.assert_async().await;
     }
 }
