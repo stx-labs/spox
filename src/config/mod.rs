@@ -31,7 +31,7 @@ use crate::config::serialization::url_deserializer;
 use crate::config::serialization::xonly_deserializer_option;
 
 pub mod error;
-mod serialization;
+pub mod serialization;
 
 /// Config environment variables prefix
 pub const CONFIG_PREFIX: &str = "SPOX";
@@ -176,6 +176,12 @@ pub struct Settings {
     /// Registry smart contract address
     #[serde(default, deserialize_with = "contract_deserializer_option")]
     pub registry_contract: Option<QualifiedContractIdentifier>,
+    /// Whether to watch for the PoX payouts that Stacks miners send to the
+    /// sBTC deposit address in the PoX-5 reward sets of the current and
+    /// previous reward cycles, and inform Emily about them. Requires
+    /// [`Settings::stacks`] as well.
+    #[serde(default)]
+    pub watch_pox_payouts: bool,
     /// Reward-claim registry config.
     ///
     /// Presence of this stanza enables the reward-claim process. Requires
@@ -271,6 +277,10 @@ impl Settings {
         }
 
         if self.registry_contract.is_some() && self.stacks.is_none() {
+            return Err(SpoxConfigError::MissingStacksConfig);
+        }
+
+        if self.watch_pox_payouts && self.stacks.is_none() {
             return Err(SpoxConfigError::MissingStacksConfig);
         }
 
@@ -461,6 +471,38 @@ mod tests {
         std::assert_matches!(
             Settings::new_from_default_config(),
             Err(SpoxConfigError::EmptyBitcoinWalletName)
+        );
+    }
+
+    /// Check that watching for PoX payouts is off unless it is enabled,
+    /// and that it can be enabled with an environment variable.
+    #[test]
+    fn watch_pox_payouts_defaults_to_false() {
+        clear_env();
+
+        let settings = Settings::new_from_default_config().unwrap();
+        assert!(!settings.watch_pox_payouts);
+
+        set_var("SPOX_WATCH_POX_PAYOUTS", "true");
+        let settings = Settings::new_from_default_config().unwrap();
+        assert!(settings.watch_pox_payouts);
+    }
+
+    /// Check that watching for PoX payouts requires the stacks config,
+    /// since we get the reward sets from a stacks node.
+    #[test]
+    fn watch_pox_payouts_requires_stacks_config() {
+        clear_env();
+
+        let mut settings = Settings::new_from_default_config().unwrap();
+        settings.stacks = None;
+        settings.watch_pox_payouts = false;
+        settings.validate().unwrap();
+
+        settings.watch_pox_payouts = true;
+        std::assert_matches!(
+            settings.validate(),
+            Err(SpoxConfigError::MissingStacksConfig)
         );
     }
 

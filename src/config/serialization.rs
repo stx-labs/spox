@@ -1,3 +1,5 @@
+//! serde utility functions.
+
 use std::str::FromStr as _;
 
 use bitcoin::ScriptBuf;
