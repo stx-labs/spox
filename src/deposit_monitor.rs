@@ -259,19 +259,20 @@ pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, contex
     let mut deposit_monitor = DepositMonitor::new(context.clone());
 
     let mut maybe_pox_payout_watcher = None;
-    if context.settings().watch_pox_payouts {
-        maybe_pox_payout_watcher = new_pox_payout_watcher(context.settings())
-            .await
-            .inspect_err(|error| {
-                tracing::error!(
-                    %error,
-                    "failed to set up watching for PoX payouts; not watching for them"
-                );
-            })
-            .ok();
-    }
 
     while let Some(chain_tip) = rx.recv().await {
+        if context.settings().watch_pox_payouts && maybe_pox_payout_watcher.is_none() {
+            maybe_pox_payout_watcher = new_pox_payout_watcher(context.settings())
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(
+                        %error,
+                        "failed to set up watching for PoX payouts; not watching for them"
+                    );
+                })
+                .ok();
+        }
+
         if let Err(error) = update_from_registry(&context).await {
             tracing::warn!(%error, "error updating from address registry");
         }
