@@ -3,17 +3,13 @@
 //!
 //! In PoX-5, the reward set of each reward cycle has a single sBTC deposit
 //! address, and Stacks miners pay it with their block commits during the
-//! reward cycle. stacks-core computes the reward set of reward cycle `N`
+//! reward cycle. Stacks Core computes the reward set of reward cycle `N`
 //! in the prepare phase at the end of reward cycle `N - 1`, and builds the
 //! sBTC deposit address from the signer data in the `sbtc-registry`
 //! contract at that point [1-2].
 //!
-//! Emily needs the deposit and reclaim scripts behind that address, so we
-//! rebuild them from the `sbtc-registry` contract as of the Stacks block
-//! that stacks-core built on when it computed the reward set.
-//!
-//! [1]: <https://github.com/stacks-network/stacks-core/blob/1b57c3fb6709ab927f9179ab6814f874c84f5303/stackslib/src/chainstate/nakamoto/signer_set.rs#L939-L1058>
-//! [2]: <https://github.com/stacks-network/stacks-core/blob/3599e1c201ef03b4ebf01e562d0f678f0343798a/stackslib/src/chainstate/nakamoto/signer_set.rs#L773-L803>
+//! [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L1063-L1182>
+//! [2]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L775-L805>
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -46,12 +42,12 @@ use crate::storage::model::VersionedDepositScriptInputs;
 use crate::storage::model::as_principal_data;
 
 /// The relative lock time, in bitcoin blocks, of the reclaim script of
-/// PoX-5 payout deposits. stacks-core uses `u16::MAX` [1].
+/// PoX-5 payout deposits. Stacks Core uses `u16::MAX` [1].
 ///
-/// [1]: <https://github.com/stacks-network/stacks-core/blob/1b57c3fb6709ab927f9179ab6814f874c84f5303/stackslib/src/chainstate/stacks/sbtc.rs#L89-L110>
+/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/stacks/sbtc.rs#L116-L137>
 const POX_5_RECLAIM_LOCK_TIME: u32 = 0xFFFF;
 
-/// The epoch from which the reward sets that stacks-core computes use a v2
+/// The epoch from which the reward sets that Stacks Core computes use a v2
 /// deposit script locked by the signer set, instead of a v1 deposit script
 /// locked by the signers' aggregate key.
 const V2_PAYOUT_EPOCH_ID: &str = "Epoch41";
@@ -82,17 +78,14 @@ impl From<&PoxInfo> for RewardCycleSchedule {
 
 impl RewardCycleSchedule {
     /// Return the bitcoin block heights of the prepare phase in which
-    /// stacks-core computes the reward set of the given reward cycle. This
+    /// Stacks Core computes the reward set of the given reward cycle. This
     /// is `None` for reward cycle 0, or if the heights overflow.
     ///
-    /// # Notes
+    /// The prepare phase ends at the block `first + cycle * length` [1],
+    /// so it starts one block after the `prepare_phase_start_block_height`
+    /// from `GET /v2/pox`.
     ///
-    /// stacks-core puts the "mod 0" block at `first + cycle * length` at
-    /// the end of the prepare phase [1], so the prepare phase starts one
-    /// block after the `prepare_phase_start_block_height` reported by
-    /// `GET /v2/pox`.
-    ///
-    /// [1]: <https://github.com/stacks-network/stacks-core/blob/1b57c3fb6709ab927f9179ab6814f874c84f5303/stackslib/src/burnchains/mod.rs#L693-L713>
+    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/burnchains/mod.rs#L774-L794>
     fn reward_set_prepare_phase(&self, reward_cycle: RewardCycle) -> Option<RangeInclusive<u64>> {
         if reward_cycle.get() == 0 {
             return None;
@@ -108,13 +101,13 @@ impl RewardCycleSchedule {
 }
 
 /// Return the deposit script version of the PoX-5 payout deposit of a
-/// reward set that stacks-core computed at the given bitcoin block height.
+/// reward set that Stacks Core computed at the given bitcoin block height.
 ///
-/// stacks-core picks the version from the epoch of the block that computes
+/// Stacks Core picks the version from the epoch of the block that computes
 /// the reward set [1]: v1 in epoch 4.0, and v2 from epoch 4.1 on. So the
 /// reward cycle in which epoch 4.1 activates usually still uses v1.
 ///
-/// [1]: <https://github.com/stacks-network/stacks-core/blob/3599e1c201ef03b4ebf01e562d0f678f0343798a/stackslib/src/chainstate/nakamoto/signer_set.rs#L773-L777>
+/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L775-L779>
 fn payout_deposit_version(epochs: &[PoxEpoch], bitcoin_block_height: u64) -> DepositScriptVersion {
     let is_v2 = epochs.iter().any(|epoch| {
         epoch.epoch_id == V2_PAYOUT_EPOCH_ID && epoch.start_height <= bitcoin_block_height
@@ -128,11 +121,11 @@ fn payout_deposit_version(epochs: &[PoxEpoch], bitcoin_block_height: u64) -> Dep
 }
 
 /// Rebuild the PoX-5 payout deposit of a reward cycle from the signer data
-/// that stacks-core read from the `sbtc-registry` contract when it
+/// that Stacks Core read from the `sbtc-registry` contract when it
 /// computed the reward set. The recipient, max fee, and reclaim script are
-/// the ones that stacks-core uses [1].
+/// the ones that Stacks Core uses [1].
 ///
-/// [1]: <https://github.com/stacks-network/stacks-core/blob/3599e1c201ef03b4ebf01e562d0f678f0343798a/stackslib/src/chainstate/nakamoto/signer_set.rs#L773-L803>
+/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L775-L805>
 fn pox_payout_deposit(
     reward_cycle: RewardCycle,
     pox_5_contract: &QualifiedContractIdentifier,
@@ -166,8 +159,7 @@ fn pox_payout_deposit(
         }
     };
 
-    // stacks-core puts nothing but OP_RETURN after the lock time, so the
-    // payouts can never be reclaimed.
+    // The payouts can never be reclaimed.
     let reclaim_script = ScriptBuf::builder().push_opcode(OP_RETURN).into_script();
 
     Ok(MonitoredDeposit {
@@ -187,9 +179,6 @@ fn pox_payout_deposit(
 /// mainnet and testnet a reward cycle is longer than that, so older
 /// reward cycles have no payouts that the signers would sweep.
 ///
-/// Everything here is derived from the Stacks node, so restarting spox
-/// does not lose track of the previous reward cycle.
-///
 /// [1]: <https://github.com/stacks-sbtc/sbtc/blob/f805f63a1eb5baaead7ab7071b4a8232862b9496/signer/src/config/default.toml#L204>
 #[derive(Debug, Clone)]
 pub struct PoxPayoutWatcher {
@@ -202,23 +191,12 @@ pub struct PoxPayoutWatcher {
     sbtc_registry: QualifiedContractIdentifier,
     /// The payout deposits of the reward cycles that we are watching, so
     /// that we do not rebuild them on every bitcoin block.
-    ///
-    /// # Notes
-    ///
-    /// We never rebuild a deposit once we have it. `GET /v2/pox` reports a
-    /// reward cycle from the last block of the prepare phase that computed
-    /// its reward set, and the computing tenure is usually the first one in
-    /// that prepare phase. So it usually takes a bitcoin reorg about a
-    /// prepare phase deep to change the block that computed the reward set.
     resolved: BTreeMap<RewardCycle, MonitoredDeposit>,
 }
 
 impl PoxPayoutWatcher {
-    /// Create a new watcher that queries the given Stacks node.
-    ///
-    /// We take the PoX-5 contract and the `sbtc-registry` contract from
-    /// the node's PoX information, since they are fixed for a node. This
-    /// fails if the node does not know about PoX-5.
+    /// Create a new watcher that queries the given Stacks node. This fails
+    /// if the node does not know about PoX-5.
     pub fn new(client: StacksClient, pox_info: &PoxInfo) -> Result<Self, Error> {
         let pox_5 = pox_info.pox_5_contract().cloned();
         let sbtc_registry = pox_info.pox_5_sbtc_registry_contract.clone();
@@ -284,20 +262,13 @@ impl PoxPayoutWatcher {
 
     /// Rebuild the PoX payout deposit of the given reward cycle.
     ///
-    /// stacks-core computes the reward set in the first block of the first
+    /// Stacks Core computes the reward set in the first block of the first
     /// tenure whose sortition is in the prepare phase, on top of that
     /// block's parent [1]. So we read the `sbtc-registry` contract as of
     /// the parent of the first block of the first canonical tenure in the
     /// prepare phase.
     ///
-    /// We skip tenures without blocks, since tenure extensions keep their
-    /// earlier sortition and never compute the reward set. We also skip
-    /// tenures that were forked out of the Stacks chain, which the lookup
-    /// by bitcoin block height still returns. stacks-core does not say
-    /// which block computed a reward set, so we check this by comparing
-    /// the tenure's first block with the canonical block at its height.
-    ///
-    /// [1]: <https://github.com/stacks-network/stacks-core/blob/1b57c3fb6709ab927f9179ab6814f874c84f5303/stackslib/src/chainstate/nakamoto/mod.rs#L5092-L5095>
+    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/mod.rs#L4924-L4927>
     async fn find_payout_deposit(
         &self,
         pox_info: &PoxInfo,
@@ -317,7 +288,7 @@ impl PoxPayoutWatcher {
             // The node lists the blocks of a tenure from the highest one,
             // following parent links, so the last block is the first block
             // of the tenure.
-            // <https://github.com/stacks-network/stacks-core/blob/1b57c3fb6709ab927f9179ab6814f874c84f5303/stackslib/src/net/api/gettenureblocks.rs#L363-L402>
+            // <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/net/api/gettenureblocks.rs#L334-L373>
             let Some(first_block) = tenure.stacks_blocks.last() else {
                 tracing::debug!(bitcoin_block_height, "the tenure has no stacks blocks");
                 continue;
@@ -403,7 +374,7 @@ mod tests {
         }
     }
 
-    /// Return the scriptPubKey of the sBTC address that stacks-core puts
+    /// Return the scriptPubKey of the sBTC address that Stacks Core puts
     /// in a PoX-5 reward set when the sbtc-registry has the given
     /// aggregate key.
     fn stacks_core_v1_script_pubkey(
@@ -425,7 +396,7 @@ mod tests {
     }
 
     /// Check that the bitcoin block heights we compute for the prepare
-    /// phase where stacks-core computes a reward set match stacks-core,
+    /// phase where Stacks Core computes a reward set match Stacks Core,
     /// including the blocks on either side of it.
     #[test_case(PoxConstants::mainnet_default(), BITCOIN_MAINNET_FIRST_BLOCK_HEIGHT; "mainnet")]
     #[test_case(PoxConstants::regtest_default(), 0; "regtest")]
@@ -449,7 +420,7 @@ mod tests {
             let start = *prepare_phase.start();
             let end = *prepare_phase.end();
 
-            // stacks-core says that the prepare phase for reward cycle N
+            // Stacks Core says that the prepare phase for reward cycle N
             // happens during reward cycle N - 1.
             let expected_start =
                 pox_constants.prepare_phase_start(first_block_height, reward_cycle - 1);
@@ -515,7 +486,7 @@ mod tests {
     ///
     /// With this schedule, the reward set of cycle `c` is computed in the
     /// prepare phase at bitcoin blocks `10c - 2` to `10c`. Each case
-    /// assumes stacks-core computes it at the first block of that prepare
+    /// assumes Stacks Core computes it at the first block of that prepare
     /// phase.
     #[test_case(55, &[(5, DepositScriptVersion::V1), (6, DepositScriptVersion::V2), (7, DepositScriptVersion::V2)]; "activation in the middle of cycle 5")]
     #[test_case(58, &[(5, DepositScriptVersion::V1), (6, DepositScriptVersion::V2), (7, DepositScriptVersion::V2)]; "activation at the start of the prepare phase of cycle 5")]
@@ -551,7 +522,7 @@ mod tests {
     }
 
     /// Check that the v1 PoX payout deposit that we rebuild has exactly
-    /// the address that stacks-core puts in the reward set.
+    /// the address that Stacks Core puts in the reward set.
     #[test_case(true; "mainnet")]
     #[test_case(false; "testnet")]
     fn v1_pox_payout_deposit_matches_stacks_core(is_mainnet: bool) {
@@ -1051,11 +1022,6 @@ mod tests {
     /// Check that the watcher picks the deposit script version from the
     /// epoch of the tenure that computed each reward set, not from the
     /// current epoch.
-    ///
-    /// Epoch 4.1 starts at bitcoin block 55, between the prepare phases of
-    /// reward cycle 5 (blocks 48 to 50) and reward cycle 6 (blocks 58 to
-    /// 60). So in reward cycle 6, the watcher should rebuild a v1 deposit
-    /// for reward cycle 5 and a v2 deposit for reward cycle 6.
     #[tokio::test]
     async fn watcher_uses_the_epoch_of_the_computing_tenure() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);

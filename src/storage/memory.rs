@@ -33,17 +33,15 @@ impl Store {
 impl Storage for SharedStore {
     /// Add a monitored deposit. If the script pubkey already exists it's a
     /// nop, unless the existing deposit is from a PoX reward cycle, in
-    /// which case the new deposit replaces it. Otherwise, the deposit would
-    /// stop being monitored when its reward cycle ages out.
+    /// which case the new deposit replaces it. Otherwise
+    /// `set_reward_cycle_deposits` would drop it with the reward cycle.
     fn add(&self, monitored_deposit: MonitoredDeposit) -> Result<(), Error> {
         let mut store = self.lock().map_err(|_| Error::PoisonedMutex)?;
 
         let key = monitored_deposit.to_script_pubkey();
         match store.monitored.entry(key) {
             Entry::Occupied(mut entry) => {
-                let is_reward_cycle_deposit =
-                    matches!(entry.get().source, MonitoredDepositSource::RewardCycle(_));
-                if is_reward_cycle_deposit {
+                if matches!(entry.get().source, MonitoredDepositSource::RewardCycle(_)) {
                     entry.insert(monitored_deposit);
                 }
             }

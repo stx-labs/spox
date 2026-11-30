@@ -255,12 +255,6 @@ fn create_deposit_request_body(
 ///
 /// If `watch_pox_payouts` is enabled, we also update the monitored PoX
 /// payout deposits on every block.
-///
-/// # Notes
-///
-/// If we cannot set up watching for PoX payouts, we log an error and keep
-/// processing the other monitored deposits. Returning instead would not
-/// stop spox while the reward claims process is still running.
 pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, context: Context) {
     let mut deposit_monitor = DepositMonitor::new(context.clone());
 
@@ -301,11 +295,8 @@ pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, contex
 }
 
 /// Create the watcher for PoX payouts that uses the Stacks node in the
-/// config.
-///
-/// This reaches out to the Stacks node, and fails if we cannot create the
-/// Stacks client, the node is unreachable, or it does not know about
-/// PoX-5.
+/// config. This fails if the auth token is invalid, or if the node is
+/// unreachable or does not know about PoX-5.
 async fn new_pox_payout_watcher(settings: &Settings) -> Result<PoxPayoutWatcher, Error> {
     let client = StacksClient::try_from(settings)?;
     let pox_info = client.get_pox_info().await?;

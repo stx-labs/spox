@@ -160,7 +160,7 @@ pub enum Error {
     #[error("the stacks node did not report the PoX-5 and sBTC registry contracts")]
     StacksNodeWithoutPox5,
 
-    /// This happens when we cannot find the tenure in which stacks-core
+    /// This happens when we cannot find the tenure in which Stacks Core
     /// computed the reward set of the given reward cycle. Either no tenure
     /// in its prepare phase has a block on the canonical Stacks chain, or
     /// the reward cycle has no prepare phase, like reward cycle 0.

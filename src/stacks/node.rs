@@ -184,7 +184,7 @@ impl NodeInfo {
 ///
 /// This is a slimmed down version of the response containing only the
 /// fields we need, the full response can be seen in:
-/// <https://github.com/stacks-network/stacks-core/blob/1b57c3fb6709ab927f9179ab6814f874c84f5303/stackslib/src/net/api/getpoxinfo.rs#L108-L148>
+/// <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/net/api/getpoxinfo.rs#L108-L152>
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PoxInfo {
     /// The bitcoin block height of the first block of the Stacks
@@ -273,7 +273,7 @@ pub struct PoxCurrentCycle {
 pub struct PoxEpoch {
     /// The epoch identifier, like `"Epoch40"`. This is a string rather
     /// than a `StacksEpochId` so that we can parse epochs that our version
-    /// of stacks-core does not know about.
+    /// of stackslib does not know about.
     pub epoch_id: String,
     /// The bitcoin block height where this epoch starts.
     pub start_height: u64,
@@ -636,17 +636,9 @@ impl StacksClient {
     /// Stacks chain, using `GET /v3/blocks/height/<stacks-height>`.
     ///
     /// The node looks the block up among the ancestors of its canonical
-    /// Stacks chain tip [1], so blocks that were forked out of the
-    /// canonical chain are never returned.
+    /// Stacks chain tip [1].
     ///
-    /// # Notes
-    ///
-    /// The response is the whole block in its consensus encoding, which
-    /// hard forks can change. We only decode the header, which changes less
-    /// often than the transactions, and return an error if it changes in a
-    /// way that our version of stackslib cannot decode.
-    ///
-    /// [1]: <https://github.com/stacks-network/stacks-core/blob/1b57c3fb6709ab927f9179ab6814f874c84f5303/stackslib/src/net/api/getblockbyheight.rs#L113-L119>
+    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/net/api/getblockbyheight.rs#L113-L119>
     #[tracing::instrument(skip_all, fields(%stacks_height))]
     pub async fn get_block_header_by_height(
         &self,
