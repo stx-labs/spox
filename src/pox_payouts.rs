@@ -189,8 +189,8 @@ pub struct PoxPayoutWatcher {
     /// The `sbtc-registry` contract that the Stacks node reads when it
     /// computes the sBTC deposit address of a PoX-5 reward set.
     sbtc_registry: QualifiedContractIdentifier,
-    /// The payout deposits of the reward cycles that we are watching, so
-    /// that we do not rebuild them on every bitcoin block.
+    /// The payout deposits that we last rebuilt for the reward cycles that
+    /// we are watching.
     resolved: BTreeMap<RewardCycle, MonitoredDeposit>,
 }
 
@@ -235,13 +235,15 @@ impl PoxPayoutWatcher {
     }
 
     /// Rebuild the PoX payout deposit of the given reward cycle, unless
-    /// we already have it or the reward cycle predates PoX-5.
+    /// the reward cycle predates PoX-5.
     ///
-    /// Failures are logged, and we try again on the next bitcoin block.
+    /// We rebuild it on every bitcoin block, since a reorg can change the
+    /// tenure that computed the reward set. If rebuilding fails, we log it
+    /// and keep watching the deposit that we last rebuilt.
     #[tracing::instrument(skip_all, fields(%reward_cycle))]
     async fn update_reward_cycle(&mut self, pox_info: &PoxInfo, reward_cycle: RewardCycle) {
-        let is_pox_5_cycle = self.pox_5.first_reward_cycle <= reward_cycle;
-        if !is_pox_5_cycle || self.resolved.contains_key(&reward_cycle) {
+        // We're not in PoX-5 yet, so no need to watch for anything.
+        if self.pox_5.first_reward_cycle > reward_cycle {
             return;
         }
 
@@ -253,10 +255,9 @@ impl PoxPayoutWatcher {
                 );
                 self.resolved.insert(reward_cycle, monitored_deposit);
             }
-            Err(error) => tracing::warn!(
-                %error,
-                "could not rebuild the PoX payout deposit of the reward cycle"
-            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not rebuild the PoX payout deposit");
+            }
         }
     }
 
@@ -740,8 +741,6 @@ mod tests {
     /// 3. The tenure at 49 has no blocks, so the watcher should move on to
     ///    the tenure at 50, whose first block is canonical, and read the
     ///    sbtc-registry as of the parent of that block.
-    /// 4. On a second update, the watcher should reuse what it rebuilt
-    ///    instead of reading the tenures and the registry again.
     #[tokio::test]
     async fn watcher_rebuilds_the_current_reward_cycle_deposit() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
@@ -761,7 +760,7 @@ mod tests {
         let pox_mock = server
             .mock("GET", "/v2/pox")
             .with_body(pox_info_body(5))
-            .expect(2)
+            .expect(1)
             .create_async()
             .await;
         // 1.
@@ -847,10 +846,6 @@ mod tests {
             MonitoredDepositSource::RewardCycle(RewardCycle::new(5))
         );
 
-        // 4.
-        watcher.update(&store).await.unwrap();
-        assert_eq!(store.get_scripts().unwrap(), vec![expected_script_pubkey]);
-
         pox_mock.assert_async().await;
         previous_cycle_mock.assert_async().await;
         forked_tenure_mock.assert_async().await;
@@ -918,11 +913,12 @@ mod tests {
     /// Mock a canonical tenure at the start of the prepare phase of the
     /// given reward cycle, and the `sbtc-registry` signer data as of the
     /// parent of its first block, with the given aggregate key. Each
-    /// request is expected once.
+    /// request is expected `hits` times.
     async fn mock_reward_set_tenure(
         server: &mut mockito::ServerGuard,
         reward_cycle: u8,
         aggregate_key: PublicKey,
+        hits: usize,
     ) -> Vec<mockito::Mock> {
         let bitcoin_block_height = 10 * u64::from(reward_cycle) - 2;
         let parent_block_id = StacksBlockId([reward_cycle; 32]);
@@ -940,36 +936,39 @@ mod tests {
             server
                 .mock("GET", tenure_path.as_str())
                 .with_body(tenure_body(bitcoin_block_height, Some(&first_block)))
-                .expect(1)
+                .expect(hits)
                 .create_async()
                 .await,
             server
                 .mock("GET", block_path.as_str())
                 .with_body(block_body(&first_block))
-                .expect(1)
+                .expect(hits)
                 .create_async()
                 .await,
             server
                 .mock("POST", signer_data_path.as_str())
                 .with_body(signer_data_body(aggregate_key))
-                .expect(1)
+                .expect(hits)
                 .create_async()
                 .await,
         ]
     }
 
     /// Check that when the current reward cycle moves on, the watcher
-    /// stops watching the reward cycle that is now two cycles old, keeps
-    /// the one it already rebuilt, and only rebuilds the new one.
+    /// stops watching the reward cycle that is now two cycles old, and
+    /// watches the previous and the new one.
     #[tokio::test]
     async fn watcher_moves_on_with_the_reward_cycle() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let mut server = mockito::Server::new_async().await;
 
         let mut mocks = Vec::new();
-        for reward_cycle in [5, 6, 7] {
+        // Reward cycle 6 is rebuilt on both updates.
+        for (reward_cycle, hits) in [(5, 1), (6, 2), (7, 1)] {
             let aggregate_key = public_key(reward_cycle);
-            mocks.extend(mock_reward_set_tenure(&mut server, reward_cycle, aggregate_key).await);
+            mocks.extend(
+                mock_reward_set_tenure(&mut server, reward_cycle, aggregate_key, hits).await,
+            );
         }
         let script_pubkey =
             |reward_cycle| stacks_core_v1_script_pubkey(public_key(reward_cycle), &pox_5_contract);
@@ -1013,10 +1012,135 @@ mod tests {
         let reward_cycles: Vec<RewardCycle> = watcher.resolved.keys().copied().collect();
         assert_eq!(reward_cycles, [RewardCycle::new(6), RewardCycle::new(7)]);
 
-        // Each reward cycle was rebuilt exactly once.
         for mock in mocks {
             mock.assert_async().await;
         }
+    }
+
+    /// Check that the watcher follows a reorg of the tenure that computed
+    /// the reward set, and keeps watching the deposit that it last rebuilt
+    /// when rebuilding fails.
+    ///
+    /// The test proceeds as follows:
+    /// 1. The tenure at bitcoin block 48 is canonical, so the watcher reads
+    ///    the sbtc-registry as of the parent of its first block.
+    /// 2. The Stacks node fails to return the tenure at 48, so the watcher
+    ///    keeps watching the deposit from step 1.
+    /// 3. The tenure at 48 is forked out of the canonical Stacks chain, and
+    ///    the canonical tenure at 49 builds on a block with a different
+    ///    signer set. The watcher should replace the deposit from step 1.
+    #[tokio::test]
+    async fn watcher_follows_reorgs_of_the_computing_tenure() {
+        let pox_5_contract = boot_code_id(POX_5_NAME, false);
+        let mut server = mockito::Server::new_async().await;
+        let registry = QualifiedContractIdentifier::parse(SBTC_REGISTRY).unwrap();
+        let signer_data_path = |tip: &StacksBlockId| {
+            format!(
+                "/v3/contracts/fast-call-read/{}/{}/get-current-signer-data?tip={tip}",
+                registry.issuer, registry.name,
+            )
+        };
+
+        // Both tenures start with a block at height 12, built on different
+        // parents.
+        let forked_parent_id = StacksBlockId([2; 32]);
+        let forked_block = block_header(12, forked_parent_id.clone());
+        let parent_block_id = StacksBlockId([3; 32]);
+        let first_block = block_header(12, parent_block_id.clone());
+
+        let pox_mock = server
+            .mock("GET", "/v2/pox")
+            .with_body(pox_info_body(5))
+            .expect(3)
+            .create_async()
+            .await;
+        let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
+        let pox_info: PoxInfo = serde_json::from_str(&pox_info_body(5)).unwrap();
+        let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
+        let store = Store::new_shared();
+
+        // 1.
+        let mocks = vec![
+            server
+                .mock("GET", "/v3/tenures/blocks/height/48")
+                .with_body(tenure_body(48, Some(&forked_block)))
+                .expect(1)
+                .create_async()
+                .await,
+            server
+                .mock("GET", "/v3/blocks/height/12")
+                .with_body(block_body(&forked_block))
+                .expect(1)
+                .create_async()
+                .await,
+            server
+                .mock("POST", signer_data_path(&forked_parent_id).as_str())
+                .with_body(signer_data_body(public_key(1)))
+                .expect(1)
+                .create_async()
+                .await,
+        ];
+        watcher.update(&store).await.unwrap();
+
+        let forked_script_pubkey = stacks_core_v1_script_pubkey(public_key(1), &pox_5_contract);
+        assert_eq!(
+            store.get_scripts().unwrap(),
+            vec![forked_script_pubkey.clone()]
+        );
+        for mock in mocks {
+            mock.assert_async().await;
+            mock.remove_async().await;
+        }
+
+        // 2.
+        let failing_mock = server
+            .mock("GET", "/v3/tenures/blocks/height/48")
+            .with_status(500)
+            .expect(1)
+            .create_async()
+            .await;
+        watcher.update(&store).await.unwrap();
+
+        assert_eq!(store.get_scripts().unwrap(), vec![forked_script_pubkey]);
+        failing_mock.assert_async().await;
+        failing_mock.remove_async().await;
+
+        // 3.
+        let mocks = vec![
+            server
+                .mock("GET", "/v3/tenures/blocks/height/48")
+                .with_body(tenure_body(48, Some(&forked_block)))
+                .expect(1)
+                .create_async()
+                .await,
+            server
+                .mock("GET", "/v3/tenures/blocks/height/49")
+                .with_body(tenure_body(49, Some(&first_block)))
+                .expect(1)
+                .create_async()
+                .await,
+            // Once for each tenure's first block.
+            server
+                .mock("GET", "/v3/blocks/height/12")
+                .with_body(block_body(&first_block))
+                .expect(2)
+                .create_async()
+                .await,
+            server
+                .mock("POST", signer_data_path(&parent_block_id).as_str())
+                .with_body(signer_data_body(public_key(2)))
+                .expect(1)
+                .create_async()
+                .await,
+        ];
+        watcher.update(&store).await.unwrap();
+
+        let script_pubkey = stacks_core_v1_script_pubkey(public_key(2), &pox_5_contract);
+        assert_eq!(store.get_scripts().unwrap(), vec![script_pubkey]);
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+        pox_mock.assert_async().await;
     }
 
     /// Check that the watcher picks the deposit script version from the
@@ -1030,7 +1154,7 @@ mod tests {
         let mut mocks = Vec::new();
         for reward_cycle in [5, 6] {
             let aggregate_key = public_key(reward_cycle);
-            mocks.extend(mock_reward_set_tenure(&mut server, reward_cycle, aggregate_key).await);
+            mocks.extend(mock_reward_set_tenure(&mut server, reward_cycle, aggregate_key, 1).await);
         }
 
         let mut body: serde_json::Value = serde_json::from_str(&pox_info_body(6)).unwrap();
