@@ -25,6 +25,7 @@ use crate::config::serialization::contract_deserializer;
 use crate::config::serialization::contract_deserializer_option;
 use crate::config::serialization::duration_seconds_deserializer;
 use crate::config::serialization::principal_deserializer;
+use crate::config::serialization::public_keys_deserializer_option;
 use crate::config::serialization::script_deserializer;
 use crate::config::serialization::stacks_address_deserializer;
 use crate::config::serialization::url_deserializer;
@@ -88,6 +89,7 @@ struct RawMonitoredDepositConfig {
     /// The signers' configured public keys, for v2 deposits. These are the
     /// compressed public keys in the sBTC registry's signer set, not the
     /// derived signing keys.
+    #[serde(default, deserialize_with = "public_keys_deserializer_option")]
     signer_public_keys: Option<Vec<PublicKey>>,
     /// The number of signatures required to spend the deposit, for v2
     /// deposits.
@@ -314,12 +316,12 @@ mod tests {
 
     use config::ConfigError;
     use config::FileFormat;
-    use secp256k1::SECP256K1;
     use test_case::test_case;
 
     use super::*;
     use crate::testing::clear_env;
     use crate::testing::set_var;
+    use crate::testing::signer_public_key;
 
     /// Helper function to quickly create a URL from a string in tests.
     fn parse_url(s: &str) -> url::Url {
@@ -529,12 +531,6 @@ mod tests {
             .try_deserialize()
     }
 
-    /// Return a deterministic compressed public key for tests.
-    fn signer_public_key(seed: u8) -> PublicKey {
-        let secret_key = SecretKey::from_slice(&[seed; 32]).unwrap();
-        PublicKey::from_secret_key(SECP256K1, &secret_key)
-    }
-
     /// Return a raw deposit config with the given signer fields, and valid
     /// values for everything else.
     fn raw_deposit_config(
@@ -608,6 +604,32 @@ mod tests {
         );
         assert_eq!(config.max_fee, 5000);
         assert_eq!(config.lock_time, 100);
+    }
+
+    /// A comma-separated environment override loads the same v2 key set
+    /// as the TOML list.
+    #[test]
+    fn v2_signer_keys_load_from_environment() {
+        let public_keys = [signer_public_key(1), signer_public_key(2)];
+        let env_key = "V2_KEYS_TEST_SIGNER_PUBLIC_KEYS";
+        set_var(env_key, format!("{}, {}", public_keys[0], public_keys[1]));
+        let toml = format!("signatures_required = 2\n{DEPOSIT_COMMON_FIELDS}");
+        let config: MonitoredDepositConfig = Config::builder()
+            .add_source(File::from_str(&toml, FileFormat::Toml))
+            .add_source(Environment::with_prefix("V2_KEYS_TEST").prefix_separator("_"))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        unsafe { std::env::remove_var(env_key) };
+
+        let DepositSigners::V2 { signer_key_set } = config.signers else {
+            panic!("expected a v2 deposit");
+        };
+        assert_eq!(
+            signer_key_set,
+            SignerKeySet::derive(public_keys, 2).unwrap()
+        );
     }
 
     /// Check that an invalid set of signer fields in a deposit stanza

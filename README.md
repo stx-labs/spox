@@ -59,10 +59,15 @@ A deposit with `signers_xonly` uses a v1 deposit script, which is locked by the 
 
 For a configured v2 deposit, replace `signers_xonly` with
 `signer_public_keys`, the signers' compressed public keys as listed in the
-sBTC registry, and `signatures_required`, the number of signatures needed
-to spend the deposit from the registry. `spox` derives the signing keys
+sBTC registry's `get-current-signer-set` result, and `signatures_required`,
+the threshold from `get-current-signer-data` in that registry. `spox` derives the signing keys
 from these public keys and uses them to lock the deposit script. See
-`src/config/default.toml` for an example.
+`src/config/default.toml` for an example. An environment override for
+`signer_public_keys` accepts comma-separated public keys.
+
+Check both values against the current registry before giving out a v2 address.
+If either is wrong, the signers cannot sweep the deposit and the depositor
+must wait for `lock_time` to reclaim it.
 
 Both versions use `recipient` and `max_fee` from the deposit config. A v1
 script encodes these values directly; a v2 script commits to their hash, so

@@ -34,7 +34,7 @@ pub enum SpoxConfigError {
     /// `signatures_required` of a v2 deposit do not make a valid signer
     /// key set, like when there are too many keys or the threshold is zero
     /// or larger than the number of keys.
-    #[error("invalid v2 signer key set; {0}")]
+    #[error("invalid v2 signer key set: {0}")]
     InvalidSignerKeySet(#[source] sbtc::error::Error),
 
     /// An error returned during parsing and building the configuration object
