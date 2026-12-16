@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use crate::config::DepositSigners;
 use crate::config::MonitoredDepositConfig;
 use crate::error::Error;
+use crate::stacks::node::RewardCycle;
 
 /// The source for a deposit
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +19,9 @@ pub enum MonitoredDepositSource {
     Config(String),
     /// Address is registered on the smart contract registry (with this ID)
     Registry(u64),
+    /// Address is the sBTC deposit address in the PoX reward set of this
+    /// reward cycle, which Stacks miners pay during the reward cycle.
+    RewardCycle(RewardCycle),
 }
 
 /// The deposit script inputs of a monitored deposit, for each supported

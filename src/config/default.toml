@@ -31,6 +31,18 @@ bitcoin_rpc_endpoint = "http://devnet:devnet@127.0.0.1:18443"
 # Environment: SPOX_REGISTRY_CONTRACT
 # registry_contract = "ST2SBXRBJJTH7GV5J93HJ62W2NRRQ46XYBK92Y039.registry"
 
+# Watch for the PoX payouts that Stacks miners send to the sBTC deposit
+# address in the PoX-5 reward sets of the current and previous reward cycles,
+# and inform Emily about them. The reward sets and signer data come from the
+# Stacks node in the `[stacks]` stanza, so this requires that stanza. If that
+# node is unreachable at startup or does not know about PoX-5, spox logs an
+# error and does not watch for PoX payouts.
+#
+# Required: false
+# Default: false
+# Environment: SPOX_WATCH_POX_PAYOUTS
+# watch_pox_payouts = false
+
 # !! ===========================================================================
 # !! Wallet configuration
 # !! ---------------------------------------------------------------------------
