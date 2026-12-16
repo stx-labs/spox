@@ -6,8 +6,35 @@ use bitcoin::secp256k1;
 use clarity::types::chainstate::StacksAddress;
 use clarity::vm::types::PrincipalData;
 use clarity::vm::types::QualifiedContractIdentifier;
+use secp256k1::PublicKey;
 use serde::Deserialize;
 use serde::Deserializer;
+
+/// Parse signer public keys from a TOML list or a comma-separated
+/// environment variable.
+pub fn public_keys_deserializer_option<'de, D>(des: D) -> Result<Option<Vec<PublicKey>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PublicKeys {
+        List(Vec<PublicKey>),
+        CommaSeparated(String),
+    }
+
+    let Some(keys) = Option::<PublicKeys>::deserialize(des)? else {
+        return Ok(None);
+    };
+    match keys {
+        PublicKeys::List(keys) => Ok(Some(keys)),
+        PublicKeys::CommaSeparated(keys) => keys
+            .split(',')
+            .map(|key| key.trim().parse().map_err(serde::de::Error::custom))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+    }
+}
 
 /// A deserializer for the url::Url type. Does not support deserializing a list,
 /// only a single URL.
@@ -85,13 +112,17 @@ where
     QualifiedContractIdentifier::parse(&literal).map_err(serde::de::Error::custom)
 }
 
-/// Parse the string into a XOnlyPublicKey
-pub fn xonly_deserializer<'de, D>(des: D) -> Result<XOnlyPublicKey, D::Error>
+/// Parse an optional string into a XOnlyPublicKey
+pub fn xonly_deserializer_option<'de, D>(des: D) -> Result<Option<XOnlyPublicKey>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let literal = <String>::deserialize(des)?;
-    secp256k1::XOnlyPublicKey::from_str(&literal).map_err(serde::de::Error::custom)
+    let Some(literal) = <Option<String>>::deserialize(des)? else {
+        return Ok(None);
+    };
+    secp256k1::XOnlyPublicKey::from_str(&literal)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 /// Parse the string into a ScriptBuf
