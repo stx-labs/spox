@@ -8,8 +8,8 @@ default = []
 testing = []
 
 [dependencies]
-sbtc = { git = "https://github.com/stacks-sbtc/sbtc.git", rev = "b2865dd9e63fb143c6b427c0c4a013233a52f283", default-features = false }
-emily-client = { git = "https://github.com/stacks-sbtc/sbtc.git", rev = "b2865dd9e63fb143c6b427c0c4a013233a52f283", default-features = false }
+sbtc = { git = "https://github.com/stacks-sbtc/sbtc.git", rev = "f805f63a1eb5baaead7ab7071b4a8232862b9496", default-features = false }
+emily-client = { git = "https://github.com/stacks-sbtc/sbtc.git", rev = "f805f63a1eb5baaead7ab7071b4a8232862b9496", default-features = false }
 
 clarity = { git = "https://github.com/stacks-network/stacks-core", rev = "1b57c3fb6709ab927f9179ab6814f874c84f5303", default-features = false }
 stackslib = { git = "https://github.com/stacks-network/stacks-core", rev = "1b57c3fb6709ab927f9179ab6814f874c84f5303", default-features = false }
@@ -32,5 +32,5 @@ lru = { version = "0.17.0", default-features = false }
 
 [dev-dependencies]
 mockito = { version = "1.7.2", default-features = false }
-testing-emily-client = { git = "https://github.com/stacks-sbtc/sbtc.git", rev = "b2865dd9e63fb143c6b427c0c4a013233a52f283", default-features = false }
+testing-emily-client = { git = "https://github.com/stacks-sbtc/sbtc.git", rev = "f805f63a1eb5baaead7ab7071b4a8232862b9496", default-features = false }
 test-case = { version = "3.3.1", default-features = false }

@@ -57,13 +57,28 @@ rescan_timestamp = 1767225600 # Jan 1 2026
 # !! Monitored deposits
 # !! ---------------------------------------------------------------------------
 # !! Each `[deposit.<alias>]` is a monitored deposit.
+# !! A deposit sets either `signers_xonly` for a v1 deposit script, or both
+# !! `signer_public_keys` and `signatures_required` for a v2 deposit script.
 # !! The value used here are for sBTC devenv, they MUST be changed in non-test
 # !! environments
 # !! ===========================================================================
 [deposit.demo]
 # sBTC devenv demo configuration
+# The signers' x-only aggregate public key, for a v1 deposit script.
 # `signers_xonly` has a placeholder value since it's not constant
 signers_xonly = "0000000000000000000000000000000000000000000000000000000000000001"
+
+# The signers' compressed public keys, as listed in the sBTC registry, for a
+# v2 deposit script. spox derives the signing keys from these. Each key must
+# be distinct, and there can be at most 16 keys.
+# signer_public_keys = [
+#   "02...",
+#   "03...",
+# ]
+
+# The number of signatures required to spend a v2 deposit. Must be between 1
+# and the number of `signer_public_keys`.
+# signatures_required = 2
 
 # sBTC recipient
 recipient = "ST3497E9JFQ7KB9VEHAZRWYKF3296WQZEXBPXG193"
