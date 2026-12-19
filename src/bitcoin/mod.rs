@@ -3,6 +3,7 @@
 use bitcoin;
 
 pub mod chain_tip;
+pub mod descriptor;
 pub mod node;
 pub mod wallet;
 
