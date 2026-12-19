@@ -157,6 +157,51 @@ pub enum Error {
     #[error("failed to transform a PrincipalData into or from JSON: {0}")]
     PrincipalDataSerdeJson(#[source] serde_json::Error),
 
+    /// Core computes another descriptor checksum. Imports stop.
+    #[error("descriptor checksum mismatch: spox {local}, bitcoin core {core}")]
+    DescriptorChecksumMismatch {
+        /// As spox builds it.
+        local: String,
+        /// As Core returns it.
+        core: String,
+    },
+
+    /// An unreadable `listdescriptors` entry.
+    #[error("cannot read listed descriptor {descriptor}: {source}")]
+    ListedDescriptor {
+        /// As Core printed it.
+        descriptor: String,
+        /// Why it was refused.
+        #[source]
+        source: crate::bitcoin::descriptor::DescriptorError,
+    },
+
+    /// The listing is larger than spox accepts.
+    #[error("the watch wallet lists {0} descriptors, more than spox accepts")]
+    WalletListingTooLarge(usize),
+
+    /// Core reports an unknown chain.
+    #[error("unknown bitcoin chain {0}")]
+    UnknownBitcoinChain(String),
+
+    /// Core's chain changed since the last listing.
+    #[error("bitcoin core network changed from {before} to {after}")]
+    BitcoinNetworkChanged {
+        /// At the last listing.
+        before: bitcoin::Network,
+        /// Now.
+        after: bitcoin::Network,
+    },
+
+    /// `importdescriptors` answered a result count unequal to the requests.
+    #[error("importdescriptors answered {answered} results for {requested} requests")]
+    ImportOutcomeCount {
+        /// Requests sent.
+        requested: usize,
+        /// Results received.
+        answered: usize,
+    },
+
     /// A `/v3/contracts/fast-call-read` request returned `okay: false`.
     ///
     /// The node still answers HTTP 200; the Clarity VM error is in `cause`.
