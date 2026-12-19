@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use bitcoin::ScriptBuf;
 
 use crate::error::Error;
+use crate::storage::NEWEST_SCRIPTS_KEPT;
+use crate::storage::Recency;
 use crate::storage::Storage;
 use crate::storage::model::MonitoredDeposit;
 
@@ -18,12 +20,41 @@ pub type SharedStore = Arc<Mutex<Store>>;
 pub struct Store {
     last_next_address_id: u64,
     monitored: HashMap<ScriptBuf, MonitoredDeposit>,
+    /// Newest monitored scripts, kept on insert so reads never scan
+    /// `monitored`.
+    newest: Vec<(Recency, ScriptBuf)>,
 }
 
 impl Store {
     /// Create an empty store wrapped in an Arc<Mutex<...>>
     pub fn new_shared() -> SharedStore {
         Arc::new(Mutex::new(Self::default()))
+    }
+
+    /// Insert unless `script` is monitored, keeping `newest` in step.
+    fn insert(&mut self, script: ScriptBuf, deposit: MonitoredDeposit) {
+        if self.monitored.contains_key(&script) {
+            return;
+        }
+        let recency = Recency::of(&deposit.source);
+        let position = self
+            .newest
+            .iter()
+            .position(|(kept, kept_script)| (recency, &script) > (*kept, kept_script))
+            .unwrap_or(self.newest.len());
+        if position < NEWEST_SCRIPTS_KEPT {
+            self.newest.insert(position, (recency, script.clone()));
+            self.newest.truncate(NEWEST_SCRIPTS_KEPT);
+        }
+        assert!(self.monitored.insert(script, deposit).is_none());
+
+        assert!(self.newest.len() <= NEWEST_SCRIPTS_KEPT);
+        assert!(self.newest.len() <= self.monitored.len());
+        let descending = self
+            .newest
+            .windows(2)
+            .all(|pair| (pair[0].0, &pair[0].1) > (pair[1].0, &pair[1].1));
+        assert!(descending, "newest is sorted newest first");
     }
 }
 
@@ -34,7 +65,7 @@ impl Storage for SharedStore {
         let mut store = self.lock().map_err(|_| Error::PoisonedMutex)?;
 
         let key = monitored_deposit.to_script_pubkey();
-        store.monitored.entry(key).or_insert(monitored_deposit);
+        store.insert(key, monitored_deposit);
         Ok(())
     }
 
@@ -50,6 +81,27 @@ impl Storage for SharedStore {
         let store = self.lock().map_err(|_| Error::PoisonedMutex)?;
 
         Ok(store.monitored.keys().cloned().collect())
+    }
+
+    fn get_newest_scripts(&self) -> Result<Vec<ScriptBuf>, Error> {
+        let store = self.lock().map_err(|_| Error::PoisonedMutex)?;
+
+        let newest: Vec<ScriptBuf> = store
+            .newest
+            .iter()
+            .map(|(_, script)| script.clone())
+            .collect();
+        assert!(newest.len() <= NEWEST_SCRIPTS_KEPT);
+        Ok(newest)
+    }
+
+    fn get_recency(&self, script: &ScriptBuf) -> Result<Option<Recency>, Error> {
+        let store = self.lock().map_err(|_| Error::PoisonedMutex)?;
+
+        Ok(store
+            .monitored
+            .get(script)
+            .map(|deposit| Recency::of(&deposit.source)))
     }
 
     /// Get the last next-address-id from the registry
