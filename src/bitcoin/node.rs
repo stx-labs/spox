@@ -3,22 +3,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitcoin::BlockHash;
 use bitcoin::ScriptBuf;
+use bitcoin::Txid;
 use bitcoincore_rpc::RpcApi;
 use bitcoincore_rpc::jsonrpc::serde_json;
 use bitcoincore_rpc::jsonrpc::simple_http;
 use bitcoincore_rpc_json::GetChainTipsResultStatus;
-use bitcoincore_rpc_json::GetDescriptorInfoResult;
 use bitcoincore_rpc_json::ImportDescriptors;
 use bitcoincore_rpc_json::ImportMultiResult;
-use bitcoincore_rpc_json::ListUnspentResultEntry;
 use bitcoincore_rpc_json::LoadWalletResult;
 use bitcoincore_rpc_json::ScanTxOutRequest;
+use bitcoincore_rpc_json::Timestamp;
 use bitcoincore_rpc_json::Utxo as RpcUtxo;
 use url::Url;
 
 use crate::bitcoin::BlockRef;
 use crate::bitcoin::Utxo;
+use crate::bitcoin::rpc::BitcoinRpc;
+use crate::bitcoin::rpc::ImportOutcome;
+use crate::bitcoin::rpc::ImportRequest;
+use crate::bitcoin::rpc::UnspentEntry;
 use crate::error::Error;
 
 impl From<RpcUtxo> for Utxo {
@@ -98,15 +103,51 @@ impl BitcoinCoreClient {
             block_height: result.height,
         })
     }
+}
 
-    /// Get UTXOs for addresses via scantxoutset
-    pub fn scan_tx_out_set<'a, I>(&self, addresses: I) -> Result<Vec<Utxo>, Error>
-    where
-        I: IntoIterator<Item = &'a ScriptBuf>,
-    {
-        let descriptors = addresses
+impl BitcoinRpc for BitcoinCoreClient {
+    fn get_block_hash(&self, height: u64) -> Result<BlockHash, Error> {
+        self.inner
+            .get_block_hash(height)
+            .map_err(Error::BitcoinCoreRpc)
+    }
+
+    fn get_raw_transaction_hex(
+        &self,
+        txid: &Txid,
+        block_hash: &BlockHash,
+    ) -> Result<String, Error> {
+        self.inner
+            .get_raw_transaction_hex(txid, Some(block_hash))
+            .map_err(Error::BitcoinCoreRpc)
+    }
+
+    fn list_unspent(&self) -> Result<Vec<UnspentEntry>, Error> {
+        // We don't expect the watched UTXO set to grow so much that returning
+        // all the UTXOs here is going to be an issue. If it does, consider
+        // switching to filtering the UTXOs by passing `addresses`. Note that we
+        // need to specify P2TR addresses, since `listunspent` requires proper
+        // addresses and not just raw script descriptors.
+        let entries = self
+            .inner
+            .list_unspent(Some(1), None, None, None, None)
+            .map_err(Error::BitcoinCoreRpc)?;
+        Ok(entries
             .into_iter()
-            .map(|addr| ScanTxOutRequest::Single(format!("raw({})", addr.to_hex_string())))
+            .map(|entry| UnspentEntry {
+                txid: entry.txid,
+                vout: entry.vout,
+                script_pub_key: entry.script_pub_key,
+                amount: entry.amount,
+                confirmations: entry.confirmations,
+            })
+            .collect())
+    }
+
+    fn scan_tx_out_set(&self, scripts: &[ScriptBuf]) -> Result<Vec<Utxo>, Error> {
+        let descriptors = scripts
+            .iter()
+            .map(|script| ScanTxOutRequest::Single(format!("raw({})", script.to_hex_string())))
             .collect::<Vec<_>>();
 
         let result =
@@ -126,8 +167,7 @@ impl BitcoinCoreClient {
         Ok(result.unspents.into_iter().map(Into::into).collect())
     }
 
-    /// Return true if a `scantxoutset` scan is already in progress
-    pub fn scan_tx_out_set_scanning(&self) -> Result<bool, Error> {
+    fn scan_tx_out_set_scanning(&self) -> Result<bool, Error> {
         // scantxoutset status returns null when no scan is running
         self.inner
             .call("scantxoutset", &["status".into()])
@@ -135,36 +175,17 @@ impl BitcoinCoreClient {
             .map(|res: serde_json::Value| !res.is_null())
     }
 
-    /// Get the canonical block hash for a given block height
-    pub fn get_block_hash(&self, block_height: u64) -> Result<bitcoin::BlockHash, Error> {
+    fn load_wallet(&self, name: &str) -> Result<(), Error> {
         self.inner
-            .get_block_hash(block_height)
+            .load_wallet(name)
+            .map(|_| ())
             .map_err(Error::BitcoinCoreRpc)
     }
 
-    /// Get the transaction hex
-    pub fn get_raw_transaction_hex(
-        &self,
-        txid: &bitcoin::Txid,
-        block_hash: &bitcoin::BlockHash,
-    ) -> Result<String, Error> {
-        self.inner
-            .get_raw_transaction_hex(txid, Some(block_hash))
-            .map_err(Error::BitcoinCoreRpc)
-    }
-
-    /// Load wallet
-    pub fn load_wallet(&self, wallet: &str) -> Result<LoadWalletResult, Error> {
-        self.inner
-            .load_wallet(wallet)
-            .map_err(Error::BitcoinCoreRpc)
-    }
-
-    /// Create a wallet
-    pub fn create_wallet(&self, wallet: &str) -> Result<LoadWalletResult, Error> {
+    fn create_wallet(&self, name: &str) -> Result<(), Error> {
         // We cannot use `create_wallet` because it's an old version missing some arguments
         let args = [
-            wallet.to_owned().into(),
+            name.to_owned().into(),
             true.into(),          // disable_private_keys
             true.into(),          // blank
             "".to_owned().into(), // passphrase
@@ -173,54 +194,98 @@ impl BitcoinCoreClient {
             true.into(),          // load_on_startup
         ];
 
-        self.inner
+        let result: LoadWalletResult = self
+            .inner
             .call("createwallet", &args)
-            .map_err(Error::BitcoinCoreRpc)
+            .map_err(Error::BitcoinCoreRpc)?;
+        tracing::info!(wallet = result.name, "created bitcoin wallet");
+        Ok(())
     }
 
-    /// List wallet descriptors for the wallet specified on client creation
-    pub fn list_descriptors(&self) -> Result<ListDescriptorsResult, Error> {
-        self.inner
+    fn list_descriptors(&self) -> Result<Vec<String>, Error> {
+        let result: ListDescriptorsResult = self
+            .inner
             .call("listdescriptors", &[])
+            .map_err(Error::BitcoinCoreRpc)?;
+        Ok(result
+            .descriptors
+            .into_iter()
+            .map(|entry| entry.desc)
+            .collect())
+    }
+
+    fn get_descriptor_info(&self, descriptor: &str) -> Result<String, Error> {
+        self.inner
+            .get_descriptor_info(descriptor)
+            .map(|info| info.descriptor)
             .map_err(Error::BitcoinCoreRpc)
     }
 
-    /// Import descriptors in the client wallet
-    pub fn import_descriptors(
-        &self,
-        descriptors: &[ImportDescriptors],
-    ) -> Result<Vec<ImportMultiResult>, Error> {
+    fn import_descriptors(&self, requests: &[ImportRequest]) -> Result<Vec<ImportOutcome>, Error> {
         // We cannot use `import_descriptors` because it accepts a single descriptor
-        let descriptors = descriptors
+        let descriptors = requests
             .iter()
-            .map(serde_json::to_value)
+            .map(|request| ImportDescriptors {
+                descriptor: request.descriptor.clone(),
+                timestamp: Timestamp::Time(request.timestamp_unix_secs),
+                internal: Some(false),
+                active: None,
+                range: None,
+                next_index: None,
+                label: None,
+            })
+            .map(|request| serde_json::to_value(&request))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| Error::BitcoinCoreRpc(e.into()))?
             .into();
 
-        self.inner
+        let results: Vec<ImportMultiResult> = self
+            .inner
             .call("importdescriptors", &[descriptors])
+            .map_err(Error::BitcoinCoreRpc)?;
+        Ok(results
+            .into_iter()
+            .map(|result| ImportOutcome {
+                success: result.success,
+                error_code: result.error.as_ref().map(|error| error.code),
+                error_message: result.error.map(|error| error.message),
+            })
+            .collect())
+    }
+
+    fn get_address_is_mine(&self, address: &str) -> Result<bool, Error> {
+        let result: AddressInfo = self
+            .inner
+            .call("getaddressinfo", &[address.into()])
+            .map_err(Error::BitcoinCoreRpc)?;
+        Ok(result.ismine)
+    }
+
+    fn uptime_secs(&self) -> Result<u64, Error> {
+        self.inner
+            .call("uptime", &[])
             .map_err(Error::BitcoinCoreRpc)
     }
 
-    /// Get a descriptor info
-    pub fn get_descriptor_info(&self, desc: &str) -> Result<GetDescriptorInfoResult, Error> {
-        self.inner
-            .get_descriptor_info(desc)
-            .map_err(Error::BitcoinCoreRpc)
+    fn get_chain_name(&self) -> Result<String, Error> {
+        let result: ChainInfo = self
+            .inner
+            .call("getblockchaininfo", &[])
+            .map_err(Error::BitcoinCoreRpc)?;
+        Ok(result.chain)
     }
+}
 
-    /// List unspent outputs tracked by the client wallet
-    pub fn list_unspent(&self) -> Result<Vec<ListUnspentResultEntry>, Error> {
-        // We don't expect the watched UTXO set to grow so much that returning
-        // all the UTXOs here is going to be an issue. If it does, consider
-        // switching to filtering the UTXOs by passing `addresses`. Note that we
-        // need to specify P2TR addresses, since `listunspent` requires proper
-        // addresses and not just raw script descriptors.
-        self.inner
-            .list_unspent(Some(1), None, None, None, None)
-            .map_err(Error::BitcoinCoreRpc)
-    }
+/// The field of `getaddressinfo` spox reads.
+#[derive(Debug, serde::Deserialize)]
+struct AddressInfo {
+    ismine: bool,
+}
+
+/// The field of `getblockchaininfo` spox reads.
+#[derive(Debug, serde::Deserialize)]
+struct ChainInfo {
+    chain: String,
 }
 
 fn build_endpoint(url: &Url, wallet: Option<&str>) -> Result<Url, Error> {

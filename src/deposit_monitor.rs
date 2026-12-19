@@ -3,11 +3,13 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::str::FromStr as _;
+use std::time::Instant;
 
 use bitcoin::BlockHash;
 use bitcoin::ScriptBuf;
 use bitcoin::Txid;
 use bitcoin::hex::DisplayHex as _;
+use bitcoincore_rpc_json::Timestamp;
 use clarity::codec::StacksMessageCodec as _;
 use clarity::vm::types::PrincipalData;
 use emily_client::apis::deposit_api;
@@ -17,18 +19,25 @@ use tokio::sync::mpsc;
 
 use crate::bitcoin::BlockRef;
 use crate::bitcoin::Utxo;
-use crate::bitcoin::wallet::import_descriptors;
+use crate::bitcoin::rpc::BitcoinRpc;
+use crate::bitcoin::wallet::Monitored;
+use crate::bitcoin::wallet::WalletSyncReport;
+use crate::bitcoin::wallet::WalletView;
 use crate::context::Context;
 use crate::error::Error;
 use crate::stacks::registry::GET_ADDRESSES_MAX_IDS;
 use crate::storage::Storage as _;
+use crate::storage::memory::SharedStore;
 use crate::storage::model::MonitoredDeposit;
 use crate::storage::model::VersionedDepositScriptInputs;
 use crate::storage::model::as_principal_data;
 
 /// Deposit monitor
-pub struct DepositMonitor {
-    context: Context,
+pub struct DepositMonitor<B> {
+    bitcoin: B,
+    storage: SharedStore,
+    /// The wallet view, `None` in scan mode.
+    wallet: Option<WalletView>,
     tx_hex_cache: LruCache<(Txid, BlockHash), String>,
     created_deposits: LruCache<(Txid, u32), ()>,
 }
@@ -43,14 +52,55 @@ const TX_HEX_CACHE_SIZE: NonZeroUsize =
 const CREATED_DEPOSITS_CACHE_SIZE: NonZeroUsize =
     NonZeroUsize::new(100_000).expect("Cache size must be non-zero");
 
-impl DepositMonitor {
-    /// Creates a new `DepositMonitor`
-    pub fn new(context: Context) -> Self {
+impl<B: BitcoinRpc> DepositMonitor<B> {
+    /// Creates a new `DepositMonitor`, in `scantxoutset` mode when
+    /// `wallet_name` is `None`.
+    pub fn new(bitcoin: B, storage: SharedStore, wallet_name: Option<String>) -> Self {
         Self {
-            context,
+            bitcoin,
+            storage,
+            wallet: wallet_name.map(WalletView::new),
             tx_hex_cache: LruCache::new(TX_HEX_CACHE_SIZE),
             created_deposits: LruCache::new(CREATED_DEPOSITS_CACHE_SIZE),
         }
+    }
+
+    /// Import what the watch wallet lacks. A no-op in scan mode or with nothing
+    /// monitored.
+    pub fn update_wallet(
+        &mut self,
+        chain_tip: &BlockRef,
+        now_secs: u64,
+        floor_unix_secs: u64,
+    ) -> Result<Option<WalletSyncReport>, Error> {
+        let Some(wallet) = self.wallet.as_mut() else {
+            return Ok(None);
+        };
+        let script_pubkeys = self.storage.get_scripts()?;
+        if script_pubkeys.is_empty() {
+            return Ok(None);
+        }
+        let newest = self.storage.get_newest_scripts()?;
+        let storage = &self.storage;
+        let rank = |script: &ScriptBuf| {
+            storage
+                .get_recency(script)?
+                .ok_or_else(|| Error::MissingMonitoredDeposit(script.clone()))
+        };
+        let monitored = Monitored {
+            scripts: &script_pubkeys,
+            newest: &newest,
+            rank: &rank,
+        };
+        wallet
+            .sync(
+                &self.bitcoin,
+                &monitored,
+                chain_tip.block_height,
+                now_secs,
+                floor_unix_secs,
+            )
+            .map(Some)
     }
 
     /// Process a `Utxo` to get a create deposit request for Emily
@@ -60,8 +110,7 @@ impl DepositMonitor {
         chain_tip: &BlockRef,
     ) -> Result<CreateDepositRequestBody, Error> {
         let monitored_deposit = self
-            .context
-            .storage()
+            .storage
             .get_by_script(&utxo.script_pub_key)?
             .ok_or_else(|| Error::MissingMonitoredDeposit(utxo.script_pub_key.clone()))?;
 
@@ -71,7 +120,7 @@ impl DepositMonitor {
             return Err(Error::DepositExpired);
         }
 
-        let bitcoin_client = self.context.bitcoin_client();
+        let bitcoin_client = &self.bitcoin;
 
         let block_hash = bitcoin_client.get_block_hash(utxo.block_height)?;
 
@@ -90,8 +139,8 @@ impl DepositMonitor {
         script_pubkeys: &[ScriptBuf],
         chain_tip: &BlockRef,
     ) -> Result<Vec<Utxo>, Error> {
-        let bitcoin = self.context.bitcoin_client();
-        if self.context.settings().node_wallet.is_none() {
+        let bitcoin = &self.bitcoin;
+        if self.wallet.is_none() {
             if bitcoin.scan_tx_out_set_scanning()? {
                 tracing::warn!(
                     "scan already in progress, attempting a new one will fail; skipping fetching utxos"
@@ -147,7 +196,7 @@ impl DepositMonitor {
         &mut self,
         chain_tip: &BlockRef,
     ) -> Result<Vec<CreateDepositRequestBody>, Error> {
-        let script_pubkeys = self.context.storage().get_scripts()?;
+        let script_pubkeys = self.storage.get_scripts()?;
         if script_pubkeys.is_empty() {
             return Ok(Vec::new());
         }
@@ -250,14 +299,26 @@ fn create_deposit_request_body(
 /// The loop for processing monitored deposits whenever a new Bitcoin block
 /// is detected.
 pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, context: Context) {
-    let mut deposit_monitor = DepositMonitor::new(context.clone());
+    let wallet_name = context
+        .settings()
+        .node_wallet
+        .as_ref()
+        .map(|wallet| wallet.name.clone());
+    let mut deposit_monitor = DepositMonitor::new(
+        context.bitcoin_client().clone(),
+        context.storage().clone(),
+        wallet_name,
+    );
+    // The only clock read, for Core restart detection.
+    let started_at = Instant::now();
 
     while let Some(chain_tip) = rx.recv().await {
         if let Err(error) = update_from_registry(&context).await {
             tracing::warn!(%error, "error updating from address registry");
         }
 
-        if let Err(error) = update_wallet(&context) {
+        let now_secs = started_at.elapsed().as_secs();
+        if let Err(error) = update_wallet(&context, &mut deposit_monitor, &chain_tip, now_secs) {
             tracing::warn!(%error, "error updating the wallet");
         }
 
@@ -318,24 +379,28 @@ async fn update_from_registry(context: &Context) -> Result<(), Error> {
     Ok(())
 }
 
-fn update_wallet(context: &Context) -> Result<(), Error> {
+fn update_wallet<B: BitcoinRpc>(
+    context: &Context,
+    deposit_monitor: &mut DepositMonitor<B>,
+    chain_tip: &BlockRef,
+    now_secs: u64,
+) -> Result<(), Error> {
     let Some(ref wallet) = context.settings().node_wallet else {
         return Ok(());
     };
+    let Timestamp::Time(floor_unix_secs) = wallet.get_rescan_timestamp()? else {
+        unreachable!("get_rescan_timestamp always returns a time");
+    };
 
-    let script_pubkeys = context.storage().get_scripts()?;
-    if script_pubkeys.is_empty() {
-        return Ok(());
+    if let Some(report) = deposit_monitor.update_wallet(chain_tip, now_secs, floor_unix_secs)? {
+        tracing::debug!(?report, "synced the watch wallet");
     }
-
-    let timestamp = wallet.get_rescan_timestamp()?;
-
-    import_descriptors(context.bitcoin_client(), &script_pubkeys, timestamp)
+    Ok(())
 }
 
-async fn fetch_and_create_deposits(
+async fn fetch_and_create_deposits<B: BitcoinRpc>(
     context: &Context,
-    deposit_monitor: &mut DepositMonitor,
+    deposit_monitor: &mut DepositMonitor<B>,
     chain_tip: &BlockRef,
 ) -> Result<(), Error> {
     let emily_config = context.emily_config();
