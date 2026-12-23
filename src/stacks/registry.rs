@@ -1,6 +1,7 @@
 //! Client for the on-chain deposit address registry.
 
 use bitcoin::ScriptBuf;
+use bitcoin::opcodes;
 use clarity::vm::ClarityName;
 use clarity::vm::Value;
 use clarity::vm::types::ListData;
@@ -174,6 +175,9 @@ impl TryFrom<RawRegisteredDeposit> for MonitoredDeposit {
         };
 
         let deposit_script = ScriptBuf::from_bytes(address.deposit_script);
+        if deposit_script.as_bytes().first() == Some(&opcodes::all::OP_SIZE.to_u8()) {
+            return Err(Error::UnsupportedRegistryV2Deposit);
+        }
         let deposit_script_inputs =
             VersionedDepositScriptInputs::V1(DepositScriptInputs::parse(&deposit_script)?);
         let reclaim_script_inputs =
@@ -199,6 +203,23 @@ mod tests {
     use clarity::vm::types::PrincipalData;
 
     use super::*;
+
+    /// A v2 script in the registry gets an explicit error instead of a
+    /// misleading v1 parsing error.
+    #[test]
+    fn v2_registry_deposit_is_rejected_explicitly() {
+        let deposit = RawRegisteredDeposit {
+            id: 1,
+            address: Some(RawRegisteredDepositScripts {
+                deposit_script: vec![opcodes::all::OP_SIZE.to_u8()],
+                reclaim_script: vec![],
+            }),
+        };
+        std::assert_matches!(
+            MonitoredDeposit::try_from(deposit),
+            Err(Error::UnsupportedRegistryV2Deposit)
+        );
+    }
 
     impl From<&RawRegisteredDepositScripts> for Value {
         fn from(value: &RawRegisteredDepositScripts) -> Self {

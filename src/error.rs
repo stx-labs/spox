@@ -41,6 +41,11 @@ pub enum Error {
     #[error("the raw deposit is missing the address scripts")]
     MissingAddressScripts,
 
+    /// This happens when a v2 deposit script is found in the registry,
+    /// which cannot supply its recipient and max fee.
+    #[error("v2 deposits aren't supported in the registry")]
+    UnsupportedRegistryV2Deposit,
+
     /// The pending deposit is expired
     #[error("the pending deposit is expired")]
     DepositExpired,

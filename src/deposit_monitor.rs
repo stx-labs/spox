@@ -387,20 +387,12 @@ mod tests {
     use sbtc::SignerKeySet;
     use sbtc::deposits::CreateDepositRequest;
     use sbtc::deposits::DepositScriptVersion;
-    use secp256k1::PublicKey;
-    use secp256k1::SECP256K1;
-    use secp256k1::SecretKey;
     use test_case::test_case;
 
     use super::*;
     use crate::config::DepositSigners;
     use crate::config::MonitoredDepositConfig;
-
-    /// Return a deterministic compressed public key for tests.
-    fn signer_public_key(seed: u8) -> PublicKey {
-        let secret_key = SecretKey::from_slice(&[seed; 32]).unwrap();
-        PublicKey::from_secret_key(SECP256K1, &secret_key)
-    }
+    use crate::testing::signer_public_key;
 
     /// Check that the request body we send to Emily passes the same
     /// validation that Emily and the signers run, for both deposit script
