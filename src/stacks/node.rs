@@ -10,7 +10,6 @@ use blockstack_lib::chainstate::nakamoto::NakamotoBlockHeader;
 use blockstack_lib::chainstate::stacks::StacksTransaction;
 use blockstack_lib::chainstate::stacks::boot::POX_5_NAME;
 use blockstack_lib::codec::StacksMessageCodec as _;
-use blockstack_lib::net::api::gettenureblocks::RPCTenure;
 use clarity::types::chainstate::BlockHeaderHash;
 use clarity::types::chainstate::ConsensusHash;
 use clarity::types::chainstate::StacksAddress;
@@ -184,17 +183,9 @@ impl NodeInfo {
 ///
 /// This is a slimmed down version of the response containing only the
 /// fields we need, the full response can be seen in:
-/// <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/net/api/getpoxinfo.rs#L108-L152>
+/// <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/net/api/getpoxinfo.rs#L108-L153>
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PoxInfo {
-    /// The bitcoin block height of the first block of the Stacks
-    /// blockchain. Reward cycles are counted from this height.
-    pub first_burnchain_block_height: u64,
-    /// The number of bitcoin blocks in a reward cycle.
-    pub reward_cycle_length: u64,
-    /// The number of bitcoin blocks at the end of each reward cycle that
-    /// make up its prepare phase.
-    pub prepare_phase_block_length: u64,
     /// The current reward cycle.
     pub current_cycle: PoxCurrentCycle,
     /// The Stacks epochs known to the node, with their bitcoin block start
@@ -244,11 +235,6 @@ impl RewardCycle {
         Self(reward_cycle)
     }
 
-    /// Return the reward cycle number.
-    pub fn get(self) -> u64 {
-        self.0
-    }
-
     /// Return the previous reward cycle, or `None` for reward cycle 0.
     pub fn previous(self) -> Option<Self> {
         self.0.checked_sub(1).map(Self)
@@ -277,6 +263,22 @@ pub struct PoxEpoch {
     pub epoch_id: String,
     /// The bitcoin block height where this epoch starts.
     pub start_height: u64,
+}
+
+/// Subset of the response from
+/// `GET /v3/stacker_set_calculation_block/<reward-cycle>`.
+///
+/// This identifies the Stacks block that computed the reward set of a
+/// reward cycle. The full response can be seen in:
+/// <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/net/api/getstackersetcalculationblock.rs#L45-L66>
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RewardSetCalculationBlock {
+    /// The ID of the block.
+    pub block_id: StacksBlockId,
+    /// The height of the bitcoin block whose sortition started the block's
+    /// tenure.
+    #[serde(rename = "burn_block_height")]
+    pub bitcoin_block_height: u64,
 }
 
 /// The signer data in the `sbtc-registry` contract, as returned by its
@@ -596,26 +598,24 @@ impl StacksClient {
             .map_err(Error::UnexpectedStacksResponse)
     }
 
-    /// Get the Stacks blocks in the tenure started by the sortition at
-    /// the given bitcoin block height, using
-    /// `GET /v3/tenures/blocks/height/<height>`.
+    /// Get the Stacks block that computed the reward set of the given
+    /// reward cycle, in the canonical Stacks chain, using
+    /// `GET /v3/stacker_set_calculation_block/<reward-cycle>`.
     ///
-    /// The blocks are listed from the node's highest known block in the
-    /// tenure, which need not be canonical, following parent links. The
-    /// tenure has no blocks if its sortition had no winner, if the winner
-    /// never mined, or if the node has not processed its blocks yet.
-    #[tracing::instrument(skip_all, fields(%bitcoin_block_height))]
-    pub async fn get_tenure_blocks_by_bitcoin_block_height(
+    /// This endpoint was added in Stacks Core 4.1.1. It fails if the reward
+    /// set has not been computed yet.
+    #[tracing::instrument(skip_all, fields(%reward_cycle))]
+    pub async fn get_reward_set_calculation_block(
         &self,
-        bitcoin_block_height: u64,
-    ) -> Result<RPCTenure, Error> {
-        let path = format!("/v3/tenures/blocks/height/{bitcoin_block_height}");
+        reward_cycle: RewardCycle,
+    ) -> Result<RewardSetCalculationBlock, Error> {
+        let path = format!("/v3/stacker_set_calculation_block/{reward_cycle}");
         let url = self
             .endpoint
             .join(&path)
             .map_err(|err| Error::PathJoin(err, self.endpoint.clone(), Cow::Owned(path)))?;
 
-        tracing::debug!("fetching the stacks blocks of the tenure");
+        tracing::debug!("fetching the block that computed the reward set");
 
         let response = self
             .client
@@ -627,30 +627,29 @@ impl StacksClient {
         response
             .error_for_status()
             .map_err(Error::StacksNodeResponse)?
-            .json::<RPCTenure>()
+            .json::<RewardSetCalculationBlock>()
             .await
             .map_err(Error::UnexpectedStacksResponse)
     }
 
-    /// Get the header of the block at the given height on the canonical
-    /// Stacks chain, using `GET /v3/blocks/height/<stacks-height>`.
+    /// Get the header of the given Nakamoto block, using
+    /// `GET /v3/blocks/<block-id>`.
     ///
-    /// The node looks the block up among the ancestors of its canonical
-    /// Stacks chain tip [1].
-    ///
-    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/net/api/getblockbyheight.rs#L113-L119>
-    #[tracing::instrument(skip_all, fields(%stacks_height))]
-    pub async fn get_block_header_by_height(
+    /// The node returns the whole block, but we only decode its header,
+    /// since hard forks change the encoding of transactions more often than
+    /// the encoding of headers.
+    #[tracing::instrument(skip_all, fields(%block_id))]
+    pub async fn get_block_header(
         &self,
-        stacks_height: u64,
+        block_id: &StacksBlockId,
     ) -> Result<NakamotoBlockHeader, Error> {
-        let path = format!("/v3/blocks/height/{stacks_height}");
+        let path = format!("/v3/blocks/{block_id}");
         let url = self
             .endpoint
             .join(&path)
             .map_err(|err| Error::PathJoin(err, self.endpoint.clone(), Cow::Owned(path)))?;
 
-        tracing::debug!("fetching the canonical stacks block at the height");
+        tracing::debug!("fetching the stacks block");
 
         let response = self
             .client
@@ -669,7 +668,7 @@ impl StacksClient {
         // A block is its header followed by its transactions, so this
         // reads the header and leaves the transaction bytes unread.
         NakamotoBlockHeader::consensus_deserialize(&mut bytes.as_ref())
-            .map_err(|error| Error::DecodeNakamotoBlockHeader(error, stacks_height))
+            .map_err(|error| Error::DecodeNakamotoBlockHeader(error, block_id.clone()))
     }
 
     /// Get the signer data in the given `sbtc-registry` contract, as of
@@ -930,12 +929,56 @@ mod tests {
         mock.assert();
     }
 
-    /// Check that we only decode the header of the block returned by
-    /// `GET /v3/blocks/height/<stacks-height>`. The bytes after the header
-    /// are not valid transactions, as could happen after a hard fork that
-    /// changes the transaction encoding, and we should not care.
+    /// Check that we can parse the response from
+    /// `GET /v3/stacker_set_calculation_block/<reward-cycle>`. The body is
+    /// the example from the Stacks Core docs [1].
+    ///
+    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/docs/rpc/components/examples/get-stacker-set-calculation-block.example.json>
     #[tokio::test]
-    async fn get_block_header_by_height_ignores_the_transactions() {
+    async fn get_reward_set_calculation_block_works() {
+        let block_id = "2d7d4a4a1f1b1d1f6c1d3f0f6a3b0c1e9a2f4d5c6b7a8e9f0a1b2c3d4e5f6a7b";
+        let body = serde_json::json!({
+            "reward_cycle": 22,
+            "block_id": block_id,
+            "block_hash": "7c1e9a2f4d5c6b7a8e9f0a1b2c3d4e5f6a7b2d7d4a4a1f1b1d1f6c1d3f0f6a3b",
+            "consensus_hash": "4c5a49be0e34dc603b66f090fd07d28a2f76a2ad",
+            "block_height": 1234,
+            "burn_block_hash": "000000000000000000013d6c3b1f5a1e0c2b4d6f8a9c7e5d3b1f0a2c4e6d8b0a",
+            "burn_block_height": 2196,
+        });
+
+        let mut stacks_node_server = mockito::Server::new_async().await;
+        let mock = stacks_node_server
+            .mock("GET", "/v3/stacker_set_calculation_block/22")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client_url = url::Url::parse(stacks_node_server.url().as_str()).unwrap();
+        let client = StacksClient::new(client_url, "").unwrap();
+
+        let calculation_block = client
+            .get_reward_set_calculation_block(RewardCycle::new(22))
+            .await
+            .unwrap();
+
+        let expected = RewardSetCalculationBlock {
+            block_id: StacksBlockId::from_hex(block_id).unwrap(),
+            bitcoin_block_height: 2196,
+        };
+        assert_eq!(calculation_block, expected);
+        mock.assert_async().await;
+    }
+
+    /// Check that we only decode the header of the block returned by
+    /// `GET /v3/blocks/<block-id>`. The bytes after the header are not
+    /// valid transactions, as could happen after a hard fork that changes
+    /// the transaction encoding, and we should not care.
+    #[tokio::test]
+    async fn get_block_header_ignores_the_transactions() {
         let header = NakamotoBlockHeader {
             chain_length: 10,
             parent_block_id: StacksBlockId([2; 32]),
@@ -945,8 +988,9 @@ mod tests {
         body.extend_from_slice(&[0xFF; 64]);
 
         let mut stacks_node_server = mockito::Server::new_async().await;
+        let path = format!("/v3/blocks/{}", header.block_id());
         let mock = stacks_node_server
-            .mock("GET", "/v3/blocks/height/10")
+            .mock("GET", path.as_str())
             .with_status(200)
             .with_header("content-type", "application/octet-stream")
             .with_body(body)
@@ -957,8 +1001,8 @@ mod tests {
         let client_url = url::Url::parse(stacks_node_server.url().as_str()).unwrap();
         let client = StacksClient::new(client_url, "").unwrap();
 
-        let canonical_header = client.get_block_header_by_height(10).await.unwrap();
-        assert_eq!(canonical_header.block_id(), header.block_id());
+        let block_header = client.get_block_header(&header.block_id()).await.unwrap();
+        assert_eq!(block_header, header);
         mock.assert_async().await;
     }
 
@@ -1121,9 +1165,6 @@ mod tests {
     #[test_case(Some(""); "empty registry contract")]
     fn pox_info_without_pox_5(registry_contract: Option<&str>) {
         let mut body = serde_json::json!({
-            "first_burnchain_block_height": 0,
-            "reward_cycle_length": 10,
-            "prepare_phase_block_length": 3,
             "current_cycle": { "id": 5 },
             "epochs": [{ "epoch_id": "Epoch33", "start_height": 0 }],
         });
@@ -1148,9 +1189,6 @@ mod tests {
     #[test]
     fn pox_info_with_pox_5() {
         let body = serde_json::json!({
-            "first_burnchain_block_height": 0,
-            "reward_cycle_length": 10,
-            "prepare_phase_block_length": 3,
             "current_cycle": { "id": 5 },
             "epochs": [{ "epoch_id": "Epoch40", "start_height": 0 }],
             "pox_5_sbtc_registry_contract": "SP000000000000000000002Q6VF78.sbtc-registry",

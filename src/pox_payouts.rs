@@ -8,11 +8,10 @@
 //! sBTC deposit address from the signer data in the `sbtc-registry`
 //! contract at that point [1-2].
 //!
-//! [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L1063-L1182>
-//! [2]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L775-L805>
+//! [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/chainstate/nakamoto/signer_set.rs#L1061-L1181>
+//! [2]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/chainstate/nakamoto/signer_set.rs#L772-L805>
 
 use std::collections::BTreeMap;
-use std::ops::RangeInclusive;
 
 use bitcoin::PublicKey;
 use bitcoin::ScriptBuf;
@@ -44,61 +43,13 @@ use crate::storage::model::as_principal_data;
 /// The relative lock time, in bitcoin blocks, of the reclaim script of
 /// PoX-5 payout deposits. Stacks Core uses `u16::MAX` [1].
 ///
-/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/stacks/sbtc.rs#L116-L137>
+/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/chainstate/stacks/sbtc.rs#L115-L137>
 const POX_5_RECLAIM_LOCK_TIME: u32 = 0xFFFF;
 
 /// The epoch from which the reward sets that Stacks Core computes use a v2
 /// deposit script locked by the signer set, instead of a v1 deposit script
 /// locked by the signers' aggregate key.
 const V2_PAYOUT_EPOCH_ID: &str = "Epoch41";
-
-/// The parameters that determine the bitcoin block heights of PoX reward
-/// cycles.
-#[derive(Debug)]
-struct RewardCycleSchedule {
-    /// The bitcoin block height of the first block of the Stacks
-    /// blockchain.
-    first_bitcoin_block_height: u64,
-    /// The number of bitcoin blocks in a reward cycle.
-    reward_cycle_length: u64,
-    /// The number of bitcoin blocks at the end of each reward cycle that
-    /// make up its prepare phase.
-    prepare_phase_length: u64,
-}
-
-impl From<&PoxInfo> for RewardCycleSchedule {
-    fn from(value: &PoxInfo) -> Self {
-        Self {
-            first_bitcoin_block_height: value.first_burnchain_block_height,
-            reward_cycle_length: value.reward_cycle_length,
-            prepare_phase_length: value.prepare_phase_block_length,
-        }
-    }
-}
-
-impl RewardCycleSchedule {
-    /// Return the bitcoin block heights of the prepare phase in which
-    /// Stacks Core computes the reward set of the given reward cycle. This
-    /// is `None` for reward cycle 0, or if the heights overflow.
-    ///
-    /// The prepare phase ends at the block `first + cycle * length` [1],
-    /// so it starts one block after the `prepare_phase_start_block_height`
-    /// from `GET /v2/pox`.
-    ///
-    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/burnchains/mod.rs#L774-L794>
-    fn reward_set_prepare_phase(&self, reward_cycle: RewardCycle) -> Option<RangeInclusive<u64>> {
-        if reward_cycle.get() == 0 {
-            return None;
-        }
-
-        let end = reward_cycle
-            .get()
-            .checked_mul(self.reward_cycle_length)?
-            .checked_add(self.first_bitcoin_block_height)?;
-        let start = end.checked_sub(self.prepare_phase_length)?.checked_add(1)?;
-        Some(start..=end)
-    }
-}
 
 /// Return the deposit script version of the PoX-5 payout deposit of a
 /// reward set that Stacks Core computed at the given bitcoin block height.
@@ -107,7 +58,7 @@ impl RewardCycleSchedule {
 /// the reward set [1]: v1 in epoch 4.0, and v2 from epoch 4.1 on. So the
 /// reward cycle in which epoch 4.1 activates usually still uses v1.
 ///
-/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L775-L779>
+/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/chainstate/nakamoto/signer_set.rs#L772-L777>
 fn payout_deposit_version(epochs: &[PoxEpoch], bitcoin_block_height: u64) -> DepositScriptVersion {
     let is_v2 = epochs.iter().any(|epoch| {
         epoch.epoch_id == V2_PAYOUT_EPOCH_ID && epoch.start_height <= bitcoin_block_height
@@ -125,7 +76,7 @@ fn payout_deposit_version(epochs: &[PoxEpoch], bitcoin_block_height: u64) -> Dep
 /// computed the reward set. The recipient, max fee, and reclaim script are
 /// the ones that Stacks Core uses [1].
 ///
-/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/signer_set.rs#L775-L805>
+/// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/chainstate/nakamoto/signer_set.rs#L772-L805>
 fn pox_payout_deposit(
     reward_cycle: RewardCycle,
     pox_5_contract: &QualifiedContractIdentifier,
@@ -238,7 +189,7 @@ impl PoxPayoutWatcher {
     /// the reward cycle predates PoX-5.
     ///
     /// We rebuild it on every bitcoin block, since a reorg can change the
-    /// tenure that computed the reward set. If rebuilding fails, we log it
+    /// block that computed the reward set. If rebuilding fails, we log it
     /// and keep watching the deposit that we last rebuilt.
     #[tracing::instrument(skip_all, fields(%reward_cycle))]
     async fn update_reward_cycle(&mut self, pox_info: &PoxInfo, reward_cycle: RewardCycle) {
@@ -263,62 +214,33 @@ impl PoxPayoutWatcher {
 
     /// Rebuild the PoX payout deposit of the given reward cycle.
     ///
-    /// Stacks Core computes the reward set in the first block of the first
-    /// tenure whose sortition is in the prepare phase, on top of that
-    /// block's parent [1]. So we read the `sbtc-registry` contract as of
-    /// the parent of the first block of the first canonical tenure in the
-    /// prepare phase.
-    ///
-    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/chainstate/nakamoto/mod.rs#L4924-L4927>
+    /// Stacks Core computes the reward set at the start of a block, before
+    /// the block's own transactions. So we read the `sbtc-registry`
+    /// contract as of the parent of the block that computed it.
     async fn find_payout_deposit(
         &self,
         pox_info: &PoxInfo,
         reward_cycle: RewardCycle,
     ) -> Result<MonitoredDeposit, Error> {
-        let schedule = RewardCycleSchedule::from(pox_info);
-        let Some(prepare_phase) = schedule.reward_set_prepare_phase(reward_cycle) else {
-            return Err(Error::MissingRewardSetTenure(reward_cycle));
-        };
+        let calculation_block = self
+            .client
+            .get_reward_set_calculation_block(reward_cycle)
+            .await?;
 
-        for bitcoin_block_height in prepare_phase {
-            let tenure = self
-                .client
-                .get_tenure_blocks_by_bitcoin_block_height(bitcoin_block_height)
-                .await?;
+        // The calculation block's metadata does not include its parent, so
+        // we get that from the block's header.
+        let block_header = self
+            .client
+            .get_block_header(&calculation_block.block_id)
+            .await?;
+        let signer_data = self
+            .client
+            .get_sbtc_signer_data(&self.sbtc_registry, &block_header.parent_block_id)
+            .await?;
+        let version =
+            payout_deposit_version(&pox_info.epochs, calculation_block.bitcoin_block_height);
 
-            // The node lists the blocks of a tenure from the highest one,
-            // following parent links, so the last block is the first block
-            // of the tenure.
-            // <https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/net/api/gettenureblocks.rs#L334-L373>
-            let Some(first_block) = tenure.stacks_blocks.last() else {
-                tracing::debug!(bitcoin_block_height, "the tenure has no stacks blocks");
-                continue;
-            };
-
-            let canonical_block = self
-                .client
-                .get_block_header_by_height(first_block.height)
-                .await?;
-            if canonical_block.block_id() != first_block.block_id {
-                tracing::debug!(
-                    bitcoin_block_height,
-                    block_id = %first_block.block_id,
-                    canonical_block_id = %canonical_block.block_id(),
-                    "the tenure is not on the canonical stacks chain"
-                );
-                continue;
-            }
-
-            let signer_data = self
-                .client
-                .get_sbtc_signer_data(&self.sbtc_registry, &first_block.parent_block_id)
-                .await?;
-            let version = payout_deposit_version(&pox_info.epochs, bitcoin_block_height);
-
-            return pox_payout_deposit(reward_cycle, &self.pox_5.contract, version, signer_data);
-        }
-
-        Err(Error::MissingRewardSetTenure(reward_cycle))
+        pox_payout_deposit(reward_cycle, &self.pox_5.contract, version, signer_data)
     }
 }
 
@@ -330,17 +252,11 @@ mod tests {
     use bitcoin::TxIn;
     use bitcoin::TxOut;
     use bitcoin::opcodes::all::OP_PUSHNUM_1;
-    use blockstack_lib::burnchains::PoxConstants;
-    use blockstack_lib::chainstate::nakamoto::NakamotoBlock;
     use blockstack_lib::chainstate::nakamoto::NakamotoBlockHeader;
     use blockstack_lib::chainstate::stacks::boot::POX_5_NAME;
     use blockstack_lib::chainstate::stacks::sbtc::sbtc_pox5_deposit_taproot_output_key;
     use blockstack_lib::codec::StacksMessageCodec as _;
-    use blockstack_lib::core::BITCOIN_MAINNET_FIRST_BLOCK_HEIGHT;
-    use blockstack_lib::net::api::gettenureblocks::RPCTenure;
-    use blockstack_lib::net::api::gettenureblocks::RPCTenureBlock;
     use blockstack_lib::util_lib::boot::boot_code_id;
-    use clarity::types::chainstate::ConsensusHash;
     use clarity::types::chainstate::StacksBlockId;
     use clarity::vm::ClarityName;
     use clarity::vm::Value;
@@ -396,65 +312,6 @@ mod tests {
             .into_script()
     }
 
-    /// Check that the bitcoin block heights we compute for the prepare
-    /// phase where Stacks Core computes a reward set match Stacks Core,
-    /// including the blocks on either side of it.
-    #[test_case(PoxConstants::mainnet_default(), BITCOIN_MAINNET_FIRST_BLOCK_HEIGHT; "mainnet")]
-    #[test_case(PoxConstants::regtest_default(), 0; "regtest")]
-    fn reward_set_prepare_phase_matches_stacks_core(
-        pox_constants: PoxConstants,
-        first_block_height: u64,
-    ) {
-        let schedule = RewardCycleSchedule {
-            first_bitcoin_block_height: first_block_height,
-            reward_cycle_length: u64::from(pox_constants.reward_cycle_length),
-            prepare_phase_length: u64::from(pox_constants.prepare_length),
-        };
-
-        // Reward cycle 0 has no prepare phase before it.
-        assert_eq!(schedule.reward_set_prepare_phase(RewardCycle::new(0)), None);
-
-        for reward_cycle in [1, 2, 3, 100] {
-            let prepare_phase = schedule
-                .reward_set_prepare_phase(RewardCycle::new(reward_cycle))
-                .unwrap();
-            let start = *prepare_phase.start();
-            let end = *prepare_phase.end();
-
-            // Stacks Core says that the prepare phase for reward cycle N
-            // happens during reward cycle N - 1.
-            let expected_start =
-                pox_constants.prepare_phase_start(first_block_height, reward_cycle - 1);
-            assert_eq!(start, expected_start, "reward cycle {reward_cycle}");
-            assert_eq!(end - start + 1, schedule.prepare_phase_length);
-
-            assert!(!pox_constants.is_in_prepare_phase(first_block_height, start - 1));
-            for bitcoin_block_height in prepare_phase {
-                let prepare_phase_cycle = pox_constants
-                    .reward_cycle_of_prepare_phase(first_block_height, bitcoin_block_height);
-                assert_eq!(
-                    prepare_phase_cycle,
-                    Some(reward_cycle),
-                    "height {bitcoin_block_height}"
-                );
-            }
-            assert!(!pox_constants.is_in_prepare_phase(first_block_height, end + 1));
-        }
-    }
-
-    /// Check that we return `None` instead of panicking when the heights
-    /// of the prepare phase do not fit in a `u64`.
-    #[test]
-    fn reward_set_prepare_phase_overflow_is_none() {
-        let schedule = RewardCycleSchedule {
-            first_bitcoin_block_height: u64::MAX - 5,
-            reward_cycle_length: 10,
-            prepare_phase_length: 3,
-        };
-
-        assert_eq!(schedule.reward_set_prepare_phase(RewardCycle::new(1)), None);
-    }
-
     /// Check that we pick the v2 deposit script from the start of epoch
     /// 4.1 on, and the v1 deposit script otherwise.
     #[test_case(&[], 100, DepositScriptVersion::V1; "no epochs")]
@@ -479,47 +336,6 @@ mod tests {
             payout_deposit_version(&epochs, bitcoin_block_height),
             expected
         );
-    }
-
-    /// Check that the reward cycle in which epoch 4.1 activates is still
-    /// paid to a v1 deposit, and that v2 deposits start with the first
-    /// reward cycle whose reward set is computed in epoch 4.1.
-    ///
-    /// With this schedule, the reward set of cycle `c` is computed in the
-    /// prepare phase at bitcoin blocks `10c - 2` to `10c`. Each case
-    /// assumes Stacks Core computes it at the first block of that prepare
-    /// phase.
-    #[test_case(55, &[(5, DepositScriptVersion::V1), (6, DepositScriptVersion::V2), (7, DepositScriptVersion::V2)]; "activation in the middle of cycle 5")]
-    #[test_case(58, &[(5, DepositScriptVersion::V1), (6, DepositScriptVersion::V2), (7, DepositScriptVersion::V2)]; "activation at the start of the prepare phase of cycle 5")]
-    #[test_case(59, &[(5, DepositScriptVersion::V1), (6, DepositScriptVersion::V1), (7, DepositScriptVersion::V2)]; "activation after the reward set of cycle 6 is computed")]
-    fn payout_deposit_version_switches_at_a_reward_cycle(
-        activation_height: u64,
-        expected: &[(u64, DepositScriptVersion)],
-    ) {
-        let schedule = RewardCycleSchedule {
-            first_bitcoin_block_height: 0,
-            reward_cycle_length: 10,
-            prepare_phase_length: 3,
-        };
-        let epochs = [
-            PoxEpoch {
-                epoch_id: "Epoch40".to_string(),
-                start_height: 0,
-            },
-            PoxEpoch {
-                epoch_id: V2_PAYOUT_EPOCH_ID.to_string(),
-                start_height: activation_height,
-            },
-        ];
-
-        for &(reward_cycle, expected_version) in expected {
-            let prepare_phase = schedule
-                .reward_set_prepare_phase(RewardCycle::new(reward_cycle))
-                .unwrap();
-            let computing_height = *prepare_phase.start();
-            let version = payout_deposit_version(&epochs, computing_height);
-            assert_eq!(version, expected_version, "reward cycle {reward_cycle}");
-        }
     }
 
     /// Check that the v1 PoX payout deposit that we rebuild has exactly
@@ -630,17 +446,9 @@ mod tests {
     /// Return the JSON body of a `GET /v2/pox` response where the given
     /// reward cycle is the current one, and reward cycle 5 is the first to
     /// use PoX-5.
-    ///
-    /// The schedule computes the reward set of reward cycle `c` in the
-    /// prepare phase at bitcoin blocks `10c - 2` to `10c`, so reward cycle
-    /// 5's prepare phase is at blocks 48 to 50, and reward cycle 4's is at
-    /// blocks 38 to 40.
     fn pox_info_body(current_cycle: u64) -> String {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         serde_json::json!({
-            "first_burnchain_block_height": 0,
-            "reward_cycle_length": 10,
-            "prepare_phase_block_length": 3,
             "current_cycle": { "id": current_cycle },
             "epochs": [{ "epoch_id": "Epoch40", "start_height": 0 }],
             "pox_5_sbtc_registry_contract": SBTC_REGISTRY,
@@ -660,45 +468,79 @@ mod tests {
         .to_string()
     }
 
-    /// Return a Nakamoto block header at the given Stacks block height,
-    /// built on the given parent block.
-    fn block_header(stacks_height: u64, parent_block_id: StacksBlockId) -> NakamotoBlockHeader {
+    /// Return the header of a block that computed a reward set. The seed
+    /// makes the block and its parent unique.
+    fn calculation_block_header(seed: u8) -> NakamotoBlockHeader {
         NakamotoBlockHeader {
-            chain_length: stacks_height,
-            parent_block_id,
+            chain_length: 100,
+            parent_block_id: StacksBlockId([seed; 32]),
             ..NakamotoBlockHeader::empty()
         }
     }
 
-    /// Return the body of a `GET /v3/blocks/height/<height>` response
-    /// for a block with the given header and no transactions.
-    fn block_body(header: &NakamotoBlockHeader) -> Vec<u8> {
-        let block = NakamotoBlock::new(header.clone(), Vec::new());
-        block.serialize_to_vec()
+    /// Return the path of the request for the block that computed the
+    /// reward set of the given reward cycle.
+    fn calculation_block_path(reward_cycle: u8) -> String {
+        format!("/v3/stacker_set_calculation_block/{reward_cycle}")
     }
 
-    /// Return the JSON body of a `GET /v3/tenures/blocks/height/<height>`
-    /// response, with a single block with the given header if given, and
-    /// no blocks otherwise.
-    fn tenure_body(bitcoin_block_height: u64, first_block: Option<&NakamotoBlockHeader>) -> String {
-        let stacks_blocks = first_block
-            .into_iter()
-            .map(|header| RPCTenureBlock {
-                block_id: header.block_id(),
-                header_type: "nakamoto".to_string(),
-                block_hash: header.block_hash(),
-                parent_block_id: header.parent_block_id.clone(),
-                height: header.chain_length,
-            })
-            .collect();
-        let tenure = RPCTenure {
-            consensus_hash: ConsensusHash([1; 20]),
-            last_sortition_ch: ConsensusHash([0; 20]),
-            burn_block_height: bitcoin_block_height,
-            burn_block_hash: "00".repeat(32),
-            stacks_blocks,
-        };
-        serde_json::to_string(&tenure).unwrap()
+    /// Return the JSON body of a response with the given block as the one
+    /// that computed the reward set of the given reward cycle. The block's
+    /// tenure starts at bitcoin block `10 * reward_cycle - 2`.
+    fn calculation_block_body(reward_cycle: u8, header: &NakamotoBlockHeader) -> String {
+        serde_json::json!({
+            "reward_cycle": reward_cycle,
+            "block_id": header.block_id().to_hex(),
+            "block_hash": header.block_hash().to_hex(),
+            "consensus_hash": header.consensus_hash.to_hex(),
+            "block_height": header.chain_length,
+            "burn_block_hash": "00".repeat(32),
+            "burn_block_height": 10 * u64::from(reward_cycle) - 2,
+        })
+        .to_string()
+    }
+
+    /// Mock the block that computed the reward set of the given reward
+    /// cycle, and the `sbtc-registry` signer data as of its parent, with
+    /// the given aggregate key. Each request is expected `hits` times.
+    ///
+    /// There is no mock for the signer data as of the block itself.
+    async fn mock_calculation_block(
+        server: &mut mockito::ServerGuard,
+        reward_cycle: u8,
+        seed: u8,
+        aggregate_key: PublicKey,
+        hits: usize,
+    ) -> Vec<mockito::Mock> {
+        let header = calculation_block_header(seed);
+        let calculation_path = calculation_block_path(reward_cycle);
+        let block_path = format!("/v3/blocks/{}", header.block_id());
+        let registry = QualifiedContractIdentifier::parse(SBTC_REGISTRY).unwrap();
+        let signer_data_path = format!(
+            "/v3/contracts/fast-call-read/{}/{}/get-current-signer-data?tip={}",
+            registry.issuer, registry.name, header.parent_block_id,
+        );
+
+        vec![
+            server
+                .mock("GET", calculation_path.as_str())
+                .with_body(calculation_block_body(reward_cycle, &header))
+                .expect(hits)
+                .create_async()
+                .await,
+            server
+                .mock("GET", block_path.as_str())
+                .with_body(header.serialize_to_vec())
+                .expect(hits)
+                .create_async()
+                .await,
+            server
+                .mock("POST", signer_data_path.as_str())
+                .with_body(signer_data_body(aggregate_key))
+                .expect(hits)
+                .create_async()
+                .await,
+        ]
     }
 
     /// Return the JSON body of a fast-call-read of
@@ -728,34 +570,14 @@ mod tests {
     }
 
     /// Check that the watcher rebuilds the payout deposit of the current
-    /// reward cycle and puts it in the store.
-    ///
-    /// The test proceeds as follows:
-    /// 1. The previous reward cycle (4) predates PoX-5, so the watcher
-    ///    should not look at its prepare phase at all.
-    /// 2. The reward set of the current reward cycle (5) is computed in the
-    ///    prepare phase at bitcoin blocks 48 to 50. The tenure at 48 was
-    ///    forked out of the canonical Stacks chain, since the canonical
-    ///    block at the height of its first block is a different block. So
-    ///    the watcher should move on to the tenure at 49.
-    /// 3. The tenure at 49 has no blocks, so the watcher should move on to
-    ///    the tenure at 50, whose first block is canonical, and read the
-    ///    sbtc-registry as of the parent of that block.
+    /// reward cycle and puts it in the store, and that it does not look for
+    /// the previous reward cycle's deposit, since that cycle predates
+    /// PoX-5.
     #[tokio::test]
     async fn watcher_rebuilds_the_current_reward_cycle_deposit() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let aggregate_key = public_key(1);
         let mut server = mockito::Server::new_async().await;
-
-        // The previous miner's tenure ends with a block at height 9. The
-        // forked-out tenure built on it, while the previous miner extended
-        // its tenure with blocks at heights 10 and 11, and the next
-        // tenure built on the block at height 11.
-        let previous_tenure_block_id = StacksBlockId([2; 32]);
-        let forked_block = block_header(10, previous_tenure_block_id.clone());
-        let extension_block = block_header(10, StacksBlockId([3; 32]));
-        let parent_block_id = StacksBlockId([4; 32]);
-        let first_block = block_header(12, parent_block_id.clone());
 
         let pox_mock = server
             .mock("GET", "/v2/pox")
@@ -763,64 +585,12 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        // 1.
         let previous_cycle_mock = server
-            .mock("GET", "/v3/tenures/blocks/height/38")
+            .mock("GET", calculation_block_path(4).as_str())
             .expect(0)
             .create_async()
             .await;
-        // 2.
-        let forked_tenure_mock = server
-            .mock("GET", "/v3/tenures/blocks/height/48")
-            .with_body(tenure_body(48, Some(&forked_block)))
-            .expect(1)
-            .create_async()
-            .await;
-        let extension_block_mock = server
-            .mock("GET", "/v3/blocks/height/10")
-            .with_body(block_body(&extension_block))
-            .expect(1)
-            .create_async()
-            .await;
-        // 3.
-        let empty_tenure_mock = server
-            .mock("GET", "/v3/tenures/blocks/height/49")
-            .with_body(tenure_body(49, None))
-            .expect(1)
-            .create_async()
-            .await;
-        let tenure_mock = server
-            .mock("GET", "/v3/tenures/blocks/height/50")
-            .with_body(tenure_body(50, Some(&first_block)))
-            .expect(1)
-            .create_async()
-            .await;
-        let first_block_mock = server
-            .mock("GET", "/v3/blocks/height/12")
-            .with_body(block_body(&first_block))
-            .expect(1)
-            .create_async()
-            .await;
-        let registry = QualifiedContractIdentifier::parse(SBTC_REGISTRY).unwrap();
-        let signer_data_path = format!(
-            "/v3/contracts/fast-call-read/{}/{}/get-current-signer-data?tip={parent_block_id}",
-            registry.issuer, registry.name,
-        );
-        let signer_data_mock = server
-            .mock("POST", signer_data_path.as_str())
-            .with_body(signer_data_body(aggregate_key))
-            .expect(1)
-            .create_async()
-            .await;
-        let forked_signer_data_path = format!(
-            "/v3/contracts/fast-call-read/{}/{}/get-current-signer-data?tip={previous_tenure_block_id}",
-            registry.issuer, registry.name,
-        );
-        let forked_signer_data_mock = server
-            .mock("POST", forked_signer_data_path.as_str())
-            .expect(0)
-            .create_async()
-            .await;
+        let mocks = mock_calculation_block(&mut server, 5, 1, aggregate_key, 1).await;
 
         let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
         let pox_info: PoxInfo = serde_json::from_str(&pox_info_body(5)).unwrap();
@@ -848,20 +618,17 @@ mod tests {
 
         pox_mock.assert_async().await;
         previous_cycle_mock.assert_async().await;
-        forked_tenure_mock.assert_async().await;
-        extension_block_mock.assert_async().await;
-        empty_tenure_mock.assert_async().await;
-        tenure_mock.assert_async().await;
-        first_block_mock.assert_async().await;
-        signer_data_mock.assert_async().await;
-        forked_signer_data_mock.assert_async().await;
+        for mock in mocks {
+            mock.assert_async().await;
+        }
     }
 
-    /// Check that when no tenure in the prepare phase has blocks, the
-    /// watcher reports an error for the reward cycle, watches nothing, and
-    /// tries again on the next update rather than remembering the failure.
+    /// Check that when we cannot get the calculation block, the watcher
+    /// watches nothing, and tries again on the next update.
     #[tokio::test]
-    async fn watcher_retries_when_the_prepare_phase_has_no_blocks() {
+    async fn watcher_retries_when_the_calculation_block_is_missing() {
+        let pox_5_contract = boot_code_id(POX_5_NAME, false);
+        let aggregate_key = public_key(1);
         let mut server = mockito::Server::new_async().await;
 
         let pox_mock = server
@@ -870,88 +637,43 @@ mod tests {
             .expect(2)
             .create_async()
             .await;
-        let mut tenure_mocks = Vec::new();
-        for bitcoin_block_height in 48..=50 {
-            let path = format!("/v3/tenures/blocks/height/{bitcoin_block_height}");
-            let tenure_mock = server
-                .mock("GET", path.as_str())
-                .with_body(tenure_body(bitcoin_block_height, None))
-                // Once for the direct call below, and once per update.
-                .expect(3)
-                .create_async()
-                .await;
-            tenure_mocks.push(tenure_mock);
-        }
+        let header = calculation_block_header(1);
+        let calculation_mock = server
+            .mock("GET", calculation_block_path(5).as_str())
+            .with_body(calculation_block_body(5, &header))
+            .expect(1)
+            .create_async()
+            .await;
+        let block_mock = server
+            .mock("GET", format!("/v3/blocks/{}", header.block_id()).as_str())
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
 
         let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
         let pox_info: PoxInfo = serde_json::from_str(&pox_info_body(5)).unwrap();
         let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
         let store = Store::new_shared();
 
-        let result = watcher
-            .find_payout_deposit(&pox_info, RewardCycle::new(5))
-            .await;
-        std::assert_matches!(
-            result,
-            Err(Error::MissingRewardSetTenure(reward_cycle)) if reward_cycle == RewardCycle::new(5)
-        );
-
         // The error is logged and the reward cycle is left unwatched.
         watcher.update(&store).await.unwrap();
         assert!(store.get_scripts().unwrap().is_empty());
-        assert!(watcher.resolved.is_empty());
+        for mock in [calculation_mock, block_mock] {
+            mock.assert_async().await;
+            mock.remove_async().await;
+        }
 
-        // The next update looks at the prepare phase again.
+        // The node now returns the block, so the next update uses it.
+        let mocks = mock_calculation_block(&mut server, 5, 1, aggregate_key, 1).await;
         watcher.update(&store).await.unwrap();
 
+        let script_pubkey = stacks_core_v1_script_pubkey(aggregate_key, &pox_5_contract);
+        assert_eq!(store.get_scripts().unwrap(), vec![script_pubkey]);
         pox_mock.assert_async().await;
-        for tenure_mock in tenure_mocks {
-            tenure_mock.assert_async().await;
+        for mock in mocks {
+            mock.assert_async().await;
         }
-    }
-
-    /// Mock a canonical tenure at the start of the prepare phase of the
-    /// given reward cycle, and the `sbtc-registry` signer data as of the
-    /// parent of its first block, with the given aggregate key. Each
-    /// request is expected `hits` times.
-    async fn mock_reward_set_tenure(
-        server: &mut mockito::ServerGuard,
-        reward_cycle: u8,
-        aggregate_key: PublicKey,
-        hits: usize,
-    ) -> Vec<mockito::Mock> {
-        let bitcoin_block_height = 10 * u64::from(reward_cycle) - 2;
-        let parent_block_id = StacksBlockId([reward_cycle; 32]);
-        let first_block = block_header(100 * u64::from(reward_cycle), parent_block_id.clone());
-        let registry = QualifiedContractIdentifier::parse(SBTC_REGISTRY).unwrap();
-
-        let tenure_path = format!("/v3/tenures/blocks/height/{bitcoin_block_height}");
-        let block_path = format!("/v3/blocks/height/{}", first_block.chain_length);
-        let signer_data_path = format!(
-            "/v3/contracts/fast-call-read/{}/{}/get-current-signer-data?tip={parent_block_id}",
-            registry.issuer, registry.name,
-        );
-
-        vec![
-            server
-                .mock("GET", tenure_path.as_str())
-                .with_body(tenure_body(bitcoin_block_height, Some(&first_block)))
-                .expect(hits)
-                .create_async()
-                .await,
-            server
-                .mock("GET", block_path.as_str())
-                .with_body(block_body(&first_block))
-                .expect(hits)
-                .create_async()
-                .await,
-            server
-                .mock("POST", signer_data_path.as_str())
-                .with_body(signer_data_body(aggregate_key))
-                .expect(hits)
-                .create_async()
-                .await,
-        ]
     }
 
     /// Check that when the current reward cycle moves on, the watcher
@@ -966,8 +688,9 @@ mod tests {
         // Reward cycle 6 is rebuilt on both updates.
         for (reward_cycle, hits) in [(5, 1), (6, 2), (7, 1)] {
             let aggregate_key = public_key(reward_cycle);
+            let seed = reward_cycle;
             mocks.extend(
-                mock_reward_set_tenure(&mut server, reward_cycle, aggregate_key, hits).await,
+                mock_calculation_block(&mut server, reward_cycle, seed, aggregate_key, hits).await,
             );
         }
         let script_pubkey =
@@ -1017,36 +740,13 @@ mod tests {
         }
     }
 
-    /// Check that the watcher follows a reorg of the tenure that computed
+    /// Check that the watcher follows a reorg of the block that computed
     /// the reward set, and keeps watching the deposit that it last rebuilt
     /// when rebuilding fails.
-    ///
-    /// The test proceeds as follows:
-    /// 1. The tenure at bitcoin block 48 is canonical, so the watcher reads
-    ///    the sbtc-registry as of the parent of its first block.
-    /// 2. The Stacks node fails to return the tenure at 48, so the watcher
-    ///    keeps watching the deposit from step 1.
-    /// 3. The tenure at 48 is forked out of the canonical Stacks chain, and
-    ///    the canonical tenure at 49 builds on a block with a different
-    ///    signer set. The watcher should replace the deposit from step 1.
     #[tokio::test]
-    async fn watcher_follows_reorgs_of_the_computing_tenure() {
+    async fn watcher_follows_reorgs_of_the_calculation_block() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let mut server = mockito::Server::new_async().await;
-        let registry = QualifiedContractIdentifier::parse(SBTC_REGISTRY).unwrap();
-        let signer_data_path = |tip: &StacksBlockId| {
-            format!(
-                "/v3/contracts/fast-call-read/{}/{}/get-current-signer-data?tip={tip}",
-                registry.issuer, registry.name,
-            )
-        };
-
-        // Both tenures start with a block at height 12, built on different
-        // parents.
-        let forked_parent_id = StacksBlockId([2; 32]);
-        let forked_block = block_header(12, forked_parent_id.clone());
-        let parent_block_id = StacksBlockId([3; 32]);
-        let first_block = block_header(12, parent_block_id.clone());
 
         let pox_mock = server
             .mock("GET", "/v2/pox")
@@ -1059,27 +759,7 @@ mod tests {
         let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
         let store = Store::new_shared();
 
-        // 1.
-        let mocks = vec![
-            server
-                .mock("GET", "/v3/tenures/blocks/height/48")
-                .with_body(tenure_body(48, Some(&forked_block)))
-                .expect(1)
-                .create_async()
-                .await,
-            server
-                .mock("GET", "/v3/blocks/height/12")
-                .with_body(block_body(&forked_block))
-                .expect(1)
-                .create_async()
-                .await,
-            server
-                .mock("POST", signer_data_path(&forked_parent_id).as_str())
-                .with_body(signer_data_body(public_key(1)))
-                .expect(1)
-                .create_async()
-                .await,
-        ];
+        let mocks = mock_calculation_block(&mut server, 5, 1, public_key(1), 1).await;
         watcher.update(&store).await.unwrap();
 
         let forked_script_pubkey = stacks_core_v1_script_pubkey(public_key(1), &pox_5_contract);
@@ -1092,10 +772,12 @@ mod tests {
             mock.remove_async().await;
         }
 
-        // 2.
+        // After a reorg, the canonical chain may not have computed the
+        // reward set yet, and the node returns a 400. We keep the deposit
+        // that we have.
         let failing_mock = server
-            .mock("GET", "/v3/tenures/blocks/height/48")
-            .with_status(500)
+            .mock("GET", calculation_block_path(5).as_str())
+            .with_status(400)
             .expect(1)
             .create_async()
             .await;
@@ -1105,34 +787,9 @@ mod tests {
         failing_mock.assert_async().await;
         failing_mock.remove_async().await;
 
-        // 3.
-        let mocks = vec![
-            server
-                .mock("GET", "/v3/tenures/blocks/height/48")
-                .with_body(tenure_body(48, Some(&forked_block)))
-                .expect(1)
-                .create_async()
-                .await,
-            server
-                .mock("GET", "/v3/tenures/blocks/height/49")
-                .with_body(tenure_body(49, Some(&first_block)))
-                .expect(1)
-                .create_async()
-                .await,
-            // Once for each tenure's first block.
-            server
-                .mock("GET", "/v3/blocks/height/12")
-                .with_body(block_body(&first_block))
-                .expect(2)
-                .create_async()
-                .await,
-            server
-                .mock("POST", signer_data_path(&parent_block_id).as_str())
-                .with_body(signer_data_body(public_key(2)))
-                .expect(1)
-                .create_async()
-                .await,
-        ];
+        // A different block computed the reward set, on top of a different
+        // signer set, so we replace the deposit.
+        let mocks = mock_calculation_block(&mut server, 5, 2, public_key(2), 1).await;
         watcher.update(&store).await.unwrap();
 
         let script_pubkey = stacks_core_v1_script_pubkey(public_key(2), &pox_5_contract);
@@ -1144,17 +801,20 @@ mod tests {
     }
 
     /// Check that the watcher picks the deposit script version from the
-    /// epoch of the tenure that computed each reward set, not from the
+    /// epoch of the block that computed each reward set, not from the
     /// current epoch.
     #[tokio::test]
-    async fn watcher_uses_the_epoch_of_the_computing_tenure() {
+    async fn watcher_uses_the_epoch_of_the_calculation_block() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let mut server = mockito::Server::new_async().await;
 
         let mut mocks = Vec::new();
         for reward_cycle in [5, 6] {
             let aggregate_key = public_key(reward_cycle);
-            mocks.extend(mock_reward_set_tenure(&mut server, reward_cycle, aggregate_key, 1).await);
+            let seed = reward_cycle;
+            mocks.extend(
+                mock_calculation_block(&mut server, reward_cycle, seed, aggregate_key, 1).await,
+            );
         }
 
         let mut body: serde_json::Value = serde_json::from_str(&pox_info_body(6)).unwrap();

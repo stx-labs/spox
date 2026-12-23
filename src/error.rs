@@ -4,8 +4,7 @@ use std::borrow::Cow;
 
 use bitcoin::ScriptBuf;
 use bitcoincore_rpc::jsonrpc;
-
-use crate::stacks::node::RewardCycle;
+use clarity::types::chainstate::StacksBlockId;
 
 /// Top-level application error
 #[derive(Debug, thiserror::Error)]
@@ -160,20 +159,12 @@ pub enum Error {
     #[error("the stacks node did not report the PoX-5 and sBTC registry contracts")]
     StacksNodeWithoutPox5,
 
-    /// This happens when we cannot find the tenure in which Stacks Core
-    /// computed the reward set of the given reward cycle. Either no tenure
-    /// in its prepare phase has a block on the canonical Stacks chain, or
-    /// the reward cycle has no prepare phase, like reward cycle 0.
-    #[error("could not find the tenure that computed the reward set; reward cycle {0}")]
-    MissingRewardSetTenure(RewardCycle),
-
-    /// This happens when the bytes returned by
-    /// `GET /v3/blocks/height/<stacks-height>` for the given Stacks block
-    /// height do not start with a Nakamoto block header that we can
-    /// decode. A hard fork that changes the header encoding causes this
-    /// until we update stackslib.
-    #[error("could not decode the nakamoto block header at stacks height {1}: {0}")]
-    DecodeNakamotoBlockHeader(#[source] blockstack_lib::codec::Error, u64),
+    /// This happens when the bytes returned by `GET /v3/blocks/<block-id>`
+    /// for the given Stacks block do not start with a Nakamoto block header
+    /// that we can decode. A hard fork that changes the header encoding
+    /// could cause this until we update stackslib.
+    #[error("could not decode the header of nakamoto block {1}: {0}")]
+    DecodeNakamotoBlockHeader(#[source] blockstack_lib::codec::Error, StacksBlockId),
 
     /// A `/v3/contracts/fast-call-read` request returned `okay: false`.
     ///

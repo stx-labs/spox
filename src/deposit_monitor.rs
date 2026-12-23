@@ -542,9 +542,6 @@ mod tests {
     async fn new_pox_payout_watcher_reads_pox_5_from_the_node() {
         let mut server = mockito::Server::new_async().await;
         let body = serde_json::json!({
-            "first_burnchain_block_height": 0,
-            "reward_cycle_length": 10,
-            "prepare_phase_block_length": 3,
             "current_cycle": { "id": 5 },
             "epochs": [{ "epoch_id": "Epoch40", "start_height": 0 }],
             "pox_5_sbtc_registry_contract": "ST000000000000000000002AMW42H.sbtc-registry",
