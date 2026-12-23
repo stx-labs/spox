@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use bitcoin::ScriptBuf;
 use bitcoincore_rpc::jsonrpc;
+use clarity::types::chainstate::StacksBlockId;
 
 /// Top-level application error
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +157,19 @@ pub enum Error {
     /// Failed to parse a JSON response from the Stacks node.
     #[error("failed to transform a PrincipalData into or from JSON: {0}")]
     PrincipalDataSerdeJson(#[source] serde_json::Error),
+
+    /// This happens when `GET /v2/pox` does not include the PoX-5
+    /// contract or the sBTC registry contract, which means the Stacks node
+    /// predates PoX-5.
+    #[error("the stacks node did not report the PoX-5 and sBTC registry contracts")]
+    StacksNodeWithoutPox5,
+
+    /// This happens when the bytes returned by `GET /v3/blocks/<block-id>`
+    /// for the given Stacks block do not start with a Nakamoto block header
+    /// that we can decode. A hard fork that changes the header encoding
+    /// could cause this until we update stackslib.
+    #[error("could not decode the header of nakamoto block {1}: {0}")]
+    DecodeNakamotoBlockHeader(#[source] blockstack_lib::codec::Error, StacksBlockId),
 
     /// A `/v3/contracts/fast-call-read` request returned `okay: false`.
     ///

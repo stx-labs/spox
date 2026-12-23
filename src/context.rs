@@ -21,6 +21,9 @@ pub struct Context {
     storage: SharedStore,
     settings: Arc<Settings>,
     registry: Option<Arc<DepositAddressRegistry>>,
+    /// The client used to find PoX payout deposits. This is `None` if
+    /// `watch_pox_payouts` is disabled.
+    pox_payout_client: Option<StacksClient>,
 }
 
 impl TryFrom<&Settings> for Context {
@@ -48,6 +51,10 @@ impl TryFrom<&Settings> for Context {
                     .map(|client| Arc::new(DepositAddressRegistry::new(registry_contract, client)))
             })
             .transpose()?;
+        let pox_payout_client = value
+            .watch_pox_payouts
+            .then(|| StacksClient::try_from(value))
+            .transpose()?;
 
         Ok(Self {
             bitcoin_client,
@@ -55,6 +62,7 @@ impl TryFrom<&Settings> for Context {
             storage: Store::new_shared(),
             settings: Arc::new(value.clone()),
             registry,
+            pox_payout_client,
         })
     }
 }
@@ -104,5 +112,47 @@ impl Context {
     /// Get a reference to the registry
     pub fn registry(&self) -> Option<&DepositAddressRegistry> {
         self.registry.as_deref()
+    }
+
+    /// Get a reference to the client used to find PoX payout deposits, or
+    /// `None` if we are not watching for PoX payouts.
+    pub fn pox_payout_client(&self) -> Option<&StacksClient> {
+        self.pox_payout_client.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Check that we only have a client for PoX payouts when watching for
+    /// them is enabled.
+    #[test]
+    fn pox_payout_client_follows_the_config() {
+        crate::testing::clear_env();
+        let mut settings = Settings::new_from_default_config().unwrap();
+
+        settings.watch_pox_payouts = false;
+        let context = Context::try_from(&settings).unwrap();
+        assert!(context.pox_payout_client().is_none());
+
+        settings.watch_pox_payouts = true;
+        let context = Context::try_from(&settings).unwrap();
+        assert!(context.pox_payout_client().is_some());
+    }
+
+    /// Check that an auth token that we cannot send to the Stacks node is
+    /// an error at startup when watching for PoX payouts.
+    #[test]
+    fn pox_payouts_reject_an_invalid_auth_token() {
+        crate::testing::clear_env();
+        let mut settings = Settings::new_from_default_config().unwrap();
+        settings.registry_contract = None;
+        settings.watch_pox_payouts = true;
+        settings.stacks.as_mut().unwrap().auth_token = "not\na header value".to_string();
+
+        let result = Context::try_from(&settings);
+
+        std::assert_matches!(result.err(), Some(Error::InvalidStacksAuthToken(_)));
     }
 }

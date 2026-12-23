@@ -20,6 +20,7 @@ use crate::bitcoin::Utxo;
 use crate::bitcoin::wallet::import_descriptors;
 use crate::context::Context;
 use crate::error::Error;
+use crate::pox_payouts::update_pox_payout_deposits;
 use crate::stacks::registry::GET_ADDRESSES_MAX_IDS;
 use crate::storage::Storage as _;
 use crate::storage::model::MonitoredDeposit;
@@ -255,6 +256,12 @@ pub async fn process_monitored_deposits(mut rx: mpsc::Receiver<BlockRef>, contex
     while let Some(chain_tip) = rx.recv().await {
         if let Err(error) = update_from_registry(&context).await {
             tracing::warn!(%error, "error updating from address registry");
+        }
+
+        if let Some(client) = context.pox_payout_client()
+            && let Err(error) = update_pox_payout_deposits(client, &context.storage()).await
+        {
+            tracing::warn!(%error, "error updating the PoX payout deposits");
         }
 
         if let Err(error) = update_wallet(&context) {

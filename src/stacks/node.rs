@@ -6,7 +6,9 @@ use std::time::Duration;
 use bitcoin::PublicKey;
 use bitcoin::XOnlyPublicKey;
 use blockstack_lib::burnchains::Txid;
+use blockstack_lib::chainstate::nakamoto::NakamotoBlockHeader;
 use blockstack_lib::chainstate::stacks::StacksTransaction;
+use blockstack_lib::chainstate::stacks::boot::POX_5_NAME;
 use blockstack_lib::codec::StacksMessageCodec as _;
 use clarity::types::chainstate::BlockHeaderHash;
 use clarity::types::chainstate::ConsensusHash;
@@ -16,6 +18,7 @@ use clarity::vm::ClarityName;
 use clarity::vm::ContractName;
 use clarity::vm::Value;
 use clarity::vm::types::BuffData;
+use clarity::vm::types::QualifiedContractIdentifier;
 use clarity::vm::types::SequenceData;
 use clarity::vm::types::StandardPrincipalData;
 use reqwest::header::AUTHORIZATION;
@@ -28,7 +31,10 @@ use serde::Deserializer;
 use url::Url;
 
 use crate::config::Settings;
+use crate::config::serialization::contract_deserializer;
+use crate::config::serialization::contract_deserializer_option;
 use crate::error::Error;
+use crate::stacks::clarity::ClarityTuple;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -170,6 +176,153 @@ impl NodeInfo {
     /// Create a new [`StacksBlockId`] from the node info.
     pub fn chain_tip(&self) -> StacksBlockId {
         StacksBlockId::new(&self.stacks_tip_consensus_hash, &self.stacks_tip)
+    }
+}
+
+/// Subset of the response from `GET /v2/pox`.
+///
+/// This is a slimmed down version of the response containing only the
+/// fields we need, the full response can be seen in:
+/// <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/net/api/getpoxinfo.rs#L108-L153>
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PoxInfo {
+    /// The current reward cycle.
+    pub current_cycle: PoxCurrentCycle,
+    /// The Stacks epochs known to the node, with their bitcoin block start
+    /// heights.
+    pub epochs: Vec<PoxEpoch>,
+    /// The sBTC registry contract that the node reads when computing the
+    /// sBTC deposit address of a PoX-5 reward set. This is `None` for nodes
+    /// that predate PoX-5.
+    #[serde(default, deserialize_with = "contract_deserializer_option")]
+    pub pox_5_sbtc_registry_contract: Option<QualifiedContractIdentifier>,
+    /// The PoX contracts known to the node, with the first reward cycle
+    /// that each one is used for.
+    #[serde(default)]
+    pub contract_versions: Vec<PoxContract>,
+}
+
+impl PoxInfo {
+    /// Return the PoX-5 boot contract, or `None` if the node does not know
+    /// about PoX-5.
+    pub fn pox_5_contract(&self) -> Option<&PoxContract> {
+        self.contract_versions
+            .iter()
+            .find(|version| version.contract.name.as_str() == POX_5_NAME)
+    }
+}
+
+/// A PoX contract in the response from `GET /v2/pox`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PoxContract {
+    /// The PoX contract. For PoX-5, it is also the recipient of the sBTC
+    /// that is minted from PoX payouts.
+    #[serde(rename = "contract_id", deserialize_with = "contract_deserializer")]
+    pub contract: QualifiedContractIdentifier,
+    /// The first reward cycle that uses this contract.
+    #[serde(rename = "first_reward_cycle_id")]
+    pub first_reward_cycle: RewardCycle,
+}
+
+/// A PoX reward cycle number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(transparent)]
+pub struct RewardCycle(u64);
+
+impl RewardCycle {
+    /// Create a new reward cycle from its number.
+    pub fn new(reward_cycle: u64) -> Self {
+        Self(reward_cycle)
+    }
+
+    /// Return the previous reward cycle, or `None` for reward cycle 0.
+    pub fn previous(self) -> Option<Self> {
+        self.0.checked_sub(1).map(Self)
+    }
+}
+
+impl std::fmt::Display for RewardCycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The current reward cycle in the response from `GET /v2/pox`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PoxCurrentCycle {
+    /// The reward cycle number.
+    pub id: RewardCycle,
+}
+
+/// A Stacks epoch in the response from `GET /v2/pox`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PoxEpoch {
+    /// The epoch identifier, like `"Epoch40"`. This is a string rather
+    /// than a `StacksEpochId` so that we can parse epochs that our version
+    /// of stackslib does not know about.
+    pub epoch_id: String,
+    /// The bitcoin block height where this epoch starts.
+    pub start_height: u64,
+}
+
+/// Subset of the response from
+/// `GET /v3/stacker_set_calculation_block/<reward-cycle>`.
+///
+/// This identifies the Stacks block that computed the reward set of a
+/// reward cycle. The full response can be seen in:
+/// <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/net/api/getstackersetcalculationblock.rs#L45-L66>
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RewardSetCalculationBlock {
+    /// The ID of the block.
+    pub block_id: StacksBlockId,
+    /// The height of the bitcoin block whose sortition started the block's
+    /// tenure.
+    #[serde(rename = "burn_block_height")]
+    pub bitcoin_block_height: u64,
+}
+
+/// The signer data in the `sbtc-registry` contract, as returned by its
+/// `get-current-signer-data` read-only function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerSetInfo {
+    /// The raw 33-byte value of the `current-aggregate-pubkey` data var.
+    ///
+    /// Before v2 signing this is the compressed aggregate public key of
+    /// the signers. After a v2 key rotation it is `0xFF` followed by a
+    /// bitcoin block hash, so it is not a public key at all.
+    pub aggregate_key: Vec<u8>,
+    /// The compressed public keys of the signers.
+    pub signer_public_keys: Vec<PublicKey>,
+    /// The number of signer signatures needed to spend a v2 deposit.
+    pub signatures_required: u16,
+}
+
+impl TryFrom<Value> for SignerSetInfo {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        let mut tuple = ClarityTuple::try_from(value)?;
+
+        let signer_public_keys = tuple
+            .remove_list("current-signer-set")?
+            .into_iter()
+            .map(|value| match value {
+                Value::Sequence(SequenceData::Buffer(BuffData { data })) => {
+                    PublicKey::from_slice(&data).map_err(Error::InvalidPublicKey)
+                }
+                _ => Err(Error::InvalidStacksResponse(
+                    "expected a buffer in the signer set",
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // SAFETY: signatures_required is capped at 128 in the smart
+        // contract, so this cast is safe.
+        Ok(SignerSetInfo {
+            aggregate_key: tuple.remove_buff("current-aggregate-pubkey")?,
+            signer_public_keys,
+            signatures_required: tuple.remove_uint("current-signature-threshold")? as u16,
+        })
     }
 }
 
@@ -419,6 +572,127 @@ impl StacksClient {
             .map_err(Error::UnexpectedStacksResponse)
     }
 
+    /// Get PoX information from `GET /v2/pox`.
+    #[tracing::instrument(skip_all)]
+    pub async fn get_pox_info(&self) -> Result<PoxInfo, Error> {
+        let path = "/v2/pox";
+        let url = self
+            .endpoint
+            .join(path)
+            .map_err(|err| Error::PathJoin(err, self.endpoint.clone(), Cow::Borrowed(path)))?;
+
+        tracing::debug!("fetching pox info");
+
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(Error::StacksNodeRequest)?;
+
+        response
+            .error_for_status()
+            .map_err(Error::StacksNodeResponse)?
+            .json::<PoxInfo>()
+            .await
+            .map_err(Error::UnexpectedStacksResponse)
+    }
+
+    /// Get the Stacks block that computed the reward set of the given
+    /// reward cycle, in the canonical Stacks chain, using
+    /// `GET /v3/stacker_set_calculation_block/<reward-cycle>`.
+    ///
+    /// This endpoint was added in Stacks Core 4.1.1. It fails if the reward
+    /// set has not been computed yet.
+    #[tracing::instrument(skip_all, fields(%reward_cycle))]
+    pub async fn get_reward_set_calculation_block(
+        &self,
+        reward_cycle: RewardCycle,
+    ) -> Result<RewardSetCalculationBlock, Error> {
+        let path = format!("/v3/stacker_set_calculation_block/{reward_cycle}");
+        let url = self
+            .endpoint
+            .join(&path)
+            .map_err(|err| Error::PathJoin(err, self.endpoint.clone(), Cow::Owned(path)))?;
+
+        tracing::debug!("fetching the block that computed the reward set");
+
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(Error::StacksNodeRequest)?;
+
+        response
+            .error_for_status()
+            .map_err(Error::StacksNodeResponse)?
+            .json::<RewardSetCalculationBlock>()
+            .await
+            .map_err(Error::UnexpectedStacksResponse)
+    }
+
+    /// Get the header of the given Nakamoto block, using
+    /// `GET /v3/blocks/<block-id>`.
+    ///
+    /// The node returns the whole block, but we only decode its header,
+    /// since hard forks change the encoding of transactions more often than
+    /// the encoding of headers.
+    #[tracing::instrument(skip_all, fields(%block_id))]
+    pub async fn get_block_header(
+        &self,
+        block_id: &StacksBlockId,
+    ) -> Result<NakamotoBlockHeader, Error> {
+        let path = format!("/v3/blocks/{block_id}");
+        let url = self
+            .endpoint
+            .join(&path)
+            .map_err(|err| Error::PathJoin(err, self.endpoint.clone(), Cow::Owned(path)))?;
+
+        tracing::debug!("fetching the stacks block");
+
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(Error::StacksNodeRequest)?;
+
+        let bytes = response
+            .error_for_status()
+            .map_err(Error::StacksNodeResponse)?
+            .bytes()
+            .await
+            .map_err(Error::UnexpectedStacksResponse)?;
+
+        // A block is its header followed by its transactions, so this
+        // reads the header and leaves the transaction bytes unread.
+        NakamotoBlockHeader::consensus_deserialize(&mut bytes.as_ref())
+            .map_err(|error| Error::DecodeNakamotoBlockHeader(error, block_id.clone()))
+    }
+
+    /// Get the signer data in the given `sbtc-registry` contract, as of
+    /// the given Stacks block.
+    #[tracing::instrument(skip_all, fields(%chain_tip))]
+    pub async fn get_sbtc_signer_data(
+        &self,
+        sbtc_registry: &QualifiedContractIdentifier,
+        chain_tip: &StacksBlockId,
+    ) -> Result<SignerSetInfo, Error> {
+        let value = self
+            .call_read(
+                &sbtc_registry.issuer,
+                &sbtc_registry.name,
+                &ClarityName::from_literal("get-current-signer-data"),
+                &sbtc_registry.issuer,
+                &[],
+                Some(chain_tip),
+            )
+            .await?;
+
+        SignerSetInfo::try_from(value)
+    }
+
     /// Retrieve the current signers' aggregate key from the `sbtc-registry`
     /// contract.
     pub async fn get_current_signers_aggregate_key(
@@ -655,6 +929,83 @@ mod tests {
         mock.assert();
     }
 
+    /// Check that we can parse the response from
+    /// `GET /v3/stacker_set_calculation_block/<reward-cycle>`. The body is
+    /// the example from the Stacks Core docs [1].
+    ///
+    /// [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/docs/rpc/components/examples/get-stacker-set-calculation-block.example.json>
+    #[tokio::test]
+    async fn get_reward_set_calculation_block_works() {
+        let block_id = "2d7d4a4a1f1b1d1f6c1d3f0f6a3b0c1e9a2f4d5c6b7a8e9f0a1b2c3d4e5f6a7b";
+        let body = serde_json::json!({
+            "reward_cycle": 22,
+            "block_id": block_id,
+            "block_hash": "7c1e9a2f4d5c6b7a8e9f0a1b2c3d4e5f6a7b2d7d4a4a1f1b1d1f6c1d3f0f6a3b",
+            "consensus_hash": "4c5a49be0e34dc603b66f090fd07d28a2f76a2ad",
+            "block_height": 1234,
+            "burn_block_hash": "000000000000000000013d6c3b1f5a1e0c2b4d6f8a9c7e5d3b1f0a2c4e6d8b0a",
+            "burn_block_height": 2196,
+        });
+
+        let mut stacks_node_server = mockito::Server::new_async().await;
+        let mock = stacks_node_server
+            .mock("GET", "/v3/stacker_set_calculation_block/22")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client_url = url::Url::parse(stacks_node_server.url().as_str()).unwrap();
+        let client = StacksClient::new(client_url, "").unwrap();
+
+        let calculation_block = client
+            .get_reward_set_calculation_block(RewardCycle::new(22))
+            .await
+            .unwrap();
+
+        let expected = RewardSetCalculationBlock {
+            block_id: StacksBlockId::from_hex(block_id).unwrap(),
+            bitcoin_block_height: 2196,
+        };
+        assert_eq!(calculation_block, expected);
+        mock.assert_async().await;
+    }
+
+    /// Check that we only decode the header of the block returned by
+    /// `GET /v3/blocks/<block-id>`. The bytes after the header are not
+    /// valid transactions, as could happen after a hard fork that changes
+    /// the transaction encoding, and we should not care.
+    #[tokio::test]
+    async fn get_block_header_ignores_the_transactions() {
+        let header = NakamotoBlockHeader {
+            chain_length: 10,
+            parent_block_id: StacksBlockId([2; 32]),
+            ..NakamotoBlockHeader::empty()
+        };
+        let mut body = header.serialize_to_vec();
+        body.extend_from_slice(&[0xFF; 64]);
+
+        let mut stacks_node_server = mockito::Server::new_async().await;
+        let path = format!("/v3/blocks/{}", header.block_id());
+        let mock = stacks_node_server
+            .mock("GET", path.as_str())
+            .with_status(200)
+            .with_header("content-type", "application/octet-stream")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client_url = url::Url::parse(stacks_node_server.url().as_str()).unwrap();
+        let client = StacksClient::new(client_url, "").unwrap();
+
+        let block_header = client.get_block_header(&header.block_id()).await.unwrap();
+        assert_eq!(block_header, header);
+        mock.assert_async().await;
+    }
+
     #[tokio::test]
     async fn get_node_info_returns_network_id() {
         // Minimal /v2/info body; serde ignores unknown fields.
@@ -754,5 +1105,113 @@ mod tests {
 
         client.get_node_info().await.unwrap();
         mock.assert();
+    }
+
+    /// Return the `get-current-signer-data` tuple with the given signer
+    /// set entries and signature threshold.
+    fn signer_data_value(signer_set: Vec<Value>, signature_threshold: u128) -> Value {
+        let tuple = clarity::vm::types::TupleData::from_data(vec![
+            (
+                ClarityName::from_literal("current-signer-set"),
+                Value::cons_list_unsanitized(signer_set).unwrap(),
+            ),
+            (
+                ClarityName::from_literal("current-aggregate-pubkey"),
+                Value::buff_from(vec![0xFF; 33]).unwrap(),
+            ),
+            (
+                ClarityName::from_literal("current-signature-threshold"),
+                Value::UInt(signature_threshold),
+            ),
+        ])
+        .unwrap();
+        Value::Tuple(tuple)
+    }
+
+    /// Check that we parse the signer data from the `sbtc-registry`, and
+    /// keep the aggregate key bytes as they are even when they are not a
+    /// public key.
+    #[test]
+    fn signer_set_info_parses_the_signer_data() {
+        let public_keys = generate_pubkeys(2);
+        let signer_set = public_keys
+            .iter()
+            .map(|key| Value::buff_from(key.to_bytes()).unwrap())
+            .collect();
+        let value = signer_data_value(signer_set, u128::from(u16::MAX));
+
+        let signer_data = SignerSetInfo::try_from(value).unwrap();
+
+        assert_eq!(signer_data.signer_public_keys, public_keys);
+        assert_eq!(signer_data.signatures_required, u16::MAX);
+        assert_eq!(signer_data.aggregate_key, vec![0xFF; 33]);
+    }
+
+    /// Check that we reject a signer set with an entry that is not a
+    /// buffer.
+    #[test]
+    fn signer_set_info_rejects_a_non_buffer_signer() {
+        let value = signer_data_value(vec![Value::UInt(1)], 1);
+
+        let result = SignerSetInfo::try_from(value);
+
+        std::assert_matches!(result, Err(Error::InvalidStacksResponse(_)));
+    }
+
+    /// Check that a `GET /v2/pox` response from a node that predates
+    /// PoX-5, which may leave out the PoX-5 fields or send an empty
+    /// registry contract, has no PoX-5 contract or sBTC registry.
+    #[test_case(None; "no pox-5 fields")]
+    #[test_case(Some(""); "empty registry contract")]
+    fn pox_info_without_pox_5(registry_contract: Option<&str>) {
+        let mut body = serde_json::json!({
+            "current_cycle": { "id": 5 },
+            "epochs": [{ "epoch_id": "Epoch33", "start_height": 0 }],
+        });
+        if let Some(registry_contract) = registry_contract {
+            body["pox_5_sbtc_registry_contract"] = registry_contract.into();
+            body["contract_versions"] = serde_json::json!([{
+                "contract_id": "SP000000000000000000002Q6VF78.pox-4",
+                "activation_burnchain_block_height": 0,
+                "first_reward_cycle_id": 0,
+            }]);
+        }
+
+        let pox_info: PoxInfo = serde_json::from_value(body).unwrap();
+
+        assert_eq!(pox_info.current_cycle.id, RewardCycle::new(5));
+        assert_eq!(pox_info.pox_5_sbtc_registry_contract, None);
+        assert_eq!(pox_info.pox_5_contract(), None);
+    }
+
+    /// Check that we find the PoX-5 contract among the PoX contracts in a
+    /// `GET /v2/pox` response, along with the sBTC registry contract.
+    #[test]
+    fn pox_info_with_pox_5() {
+        let body = serde_json::json!({
+            "current_cycle": { "id": 5 },
+            "epochs": [{ "epoch_id": "Epoch40", "start_height": 0 }],
+            "pox_5_sbtc_registry_contract": "SP000000000000000000002Q6VF78.sbtc-registry",
+            "contract_versions": [
+                {
+                    "contract_id": "SP000000000000000000002Q6VF78.pox-4",
+                    "activation_burnchain_block_height": 0,
+                    "first_reward_cycle_id": 0,
+                },
+                {
+                    "contract_id": "SP000000000000000000002Q6VF78.pox-5",
+                    "activation_burnchain_block_height": 41,
+                    "first_reward_cycle_id": 5,
+                },
+            ],
+        });
+
+        let pox_info: PoxInfo = serde_json::from_value(body).unwrap();
+
+        let pox_5 = pox_info.pox_5_contract().unwrap();
+        assert_eq!(pox_5.contract.name.as_str(), POX_5_NAME);
+        assert_eq!(pox_5.first_reward_cycle, RewardCycle::new(5));
+        let registry = pox_info.pox_5_sbtc_registry_contract.unwrap();
+        assert_eq!(registry.name.as_str(), "sbtc-registry");
     }
 }

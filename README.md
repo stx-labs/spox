@@ -98,6 +98,12 @@ To inspect the Bitcoin address for a given registry entry:
 ./spox -c <config file> get-registry-address <address id> -n <network>
 ```
 
+### Watching PoX payouts
+
+In PoX-5, Stacks miners pay a single sBTC deposit address each reward cycle. Set `watch_pox_payouts = true` and fill in the `stacks` stanza to have `spox` watch for these payouts too. The Stacks node must run Stacks Core 4.1.1 or later.
+
+On every Bitcoin block, `spox` gets the current reward cycle from the Stacks node's `/v2/pox` endpoint. For the current and previous reward cycles, it gets the Stacks block that computed the cycle's reward set, and rebuilds the deposit from the `sbtc-registry` contract state. Reward sets computed in epoch 4.0 use a deposit locked by the signers' aggregate key, and ones computed from epoch 4.1 on use the signer set.
+
 ## Run `spox`
 
 Once the configuration is completed, you can run `spox`:

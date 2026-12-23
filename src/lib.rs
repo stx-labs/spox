@@ -8,6 +8,7 @@ pub mod deposit_monitor;
 pub mod dispatch;
 pub mod error;
 pub mod logging;
+pub mod pox_payouts;
 pub mod reward_claim_process;
 pub mod stacks;
 pub mod storage;

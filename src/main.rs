@@ -89,6 +89,9 @@ async fn get_deposit_address(
         match &deposit.source {
             MonitoredDepositSource::Config(alias) => println!("{alias}: {address}"),
             MonitoredDepositSource::Registry(id) => println!("id={id}: {address}"),
+            MonitoredDepositSource::RewardCycle(reward_cycle) => {
+                println!("reward-cycle={reward_cycle}: {address}")
+            }
         }
     }
     Ok(())
