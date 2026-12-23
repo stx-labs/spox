@@ -11,8 +11,6 @@
 //! [1]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/chainstate/nakamoto/signer_set.rs#L1061-L1181>
 //! [2]: <https://github.com/stacks-network/stacks-core/blob/4.1.1/stackslib/src/chainstate/nakamoto/signer_set.rs#L772-L805>
 
-use std::collections::BTreeMap;
-
 use bitcoin::PublicKey;
 use bitcoin::ScriptBuf;
 use bitcoin::XOnlyPublicKey;
@@ -27,9 +25,7 @@ use sbtc::deposits::DepositScriptVersion;
 use sbtc::deposits::ReclaimScriptInputs;
 
 use crate::error::Error;
-use crate::stacks::node::PoxContract;
 use crate::stacks::node::PoxEpoch;
-use crate::stacks::node::PoxInfo;
 use crate::stacks::node::RewardCycle;
 use crate::stacks::node::SignerSetInfo;
 use crate::stacks::node::StacksClient;
@@ -123,125 +119,92 @@ fn pox_payout_deposit(
     })
 }
 
-/// Watches for the PoX payouts of the current and previous reward cycles.
+/// Add the PoX payout deposits of the current and previous reward cycles to
+/// the monitored deposits in the store.
 ///
 /// The sBTC signers ignore deposits confirmed more than their context
 /// window, 1000 bitcoin blocks by default [1], before the chain tip. On
 /// mainnet and testnet a reward cycle is longer than that, so older
 /// reward cycles have no payouts that the signers would sweep.
 ///
+/// We rebuild both deposits on every bitcoin block, since a reorg can
+/// change the block that computed a reward set. If rebuilding one fails,
+/// we log it and try again on the next bitcoin block. Deposits that we
+/// added before stay in the store.
+///
+/// This fails if the Stacks node does not know about PoX-5.
+///
 /// [1]: <https://github.com/stacks-sbtc/sbtc/blob/f805f63a1eb5baaead7ab7071b4a8232862b9496/signer/src/config/default.toml#L204>
-#[derive(Debug, Clone)]
-pub struct PoxPayoutWatcher {
-    /// The client used to query the Stacks node.
-    client: StacksClient,
-    /// The PoX-5 boot contract, with the first reward cycle that uses it.
-    pox_5: PoxContract,
-    /// The `sbtc-registry` contract that the Stacks node reads when it
-    /// computes the sBTC deposit address of a PoX-5 reward set.
-    sbtc_registry: QualifiedContractIdentifier,
-    /// The payout deposits that we last rebuilt for the reward cycles that
-    /// we are watching.
-    resolved: BTreeMap<RewardCycle, MonitoredDeposit>,
-}
+#[tracing::instrument(skip_all)]
+pub async fn update_pox_payout_deposits(
+    client: &StacksClient,
+    store: &SharedStore,
+) -> Result<(), Error> {
+    let pox_info = client.get_pox_info().await?;
+    let sbtc_registry = pox_info.pox_5_sbtc_registry_contract.as_ref();
+    let Some((pox_5, sbtc_registry)) = pox_info.pox_5_contract().zip(sbtc_registry) else {
+        return Err(Error::StacksNodeWithoutPox5);
+    };
 
-impl PoxPayoutWatcher {
-    /// Create a new watcher that queries the given Stacks node. This fails
-    /// if the node does not know about PoX-5.
-    pub fn new(client: StacksClient, pox_info: &PoxInfo) -> Result<Self, Error> {
-        let pox_5 = pox_info.pox_5_contract().cloned();
-        let sbtc_registry = pox_info.pox_5_sbtc_registry_contract.clone();
-        let Some((pox_5, sbtc_registry)) = pox_5.zip(sbtc_registry) else {
-            return Err(Error::StacksNodeWithoutPox5);
-        };
+    let current_cycle = pox_info.current_cycle.id;
+    let reward_cycles = [current_cycle.previous(), Some(current_cycle)]
+        .into_iter()
+        .flatten()
+        // Earlier reward cycles do not pay to an sBTC deposit address.
+        .filter(|reward_cycle| *reward_cycle >= pox_5.first_reward_cycle);
 
-        Ok(Self {
+    for reward_cycle in reward_cycles {
+        let result = find_payout_deposit(
             client,
-            pox_5,
+            &pox_5.contract,
             sbtc_registry,
-            resolved: BTreeMap::new(),
-        })
-    }
-
-    /// Update the monitored PoX payout deposits in the store to the ones
-    /// of the current and previous reward cycles.
-    #[tracing::instrument(skip_all)]
-    pub async fn update(&mut self, store: &SharedStore) -> Result<(), Error> {
-        let pox_info = self.client.get_pox_info().await?;
-        let current_cycle = pox_info.current_cycle.id;
-        let reward_cycles: Vec<RewardCycle> = [current_cycle.previous(), Some(current_cycle)]
-            .into_iter()
-            .flatten()
-            .collect();
-
-        for reward_cycle in reward_cycles.iter() {
-            self.update_reward_cycle(&pox_info, *reward_cycle).await;
-        }
-
-        self.resolved
-            .retain(|reward_cycle, _| reward_cycles.contains(reward_cycle));
-
-        let monitored_deposits = self.resolved.values().cloned().collect();
-        store.set_reward_cycle_deposits(monitored_deposits)
-    }
-
-    /// Rebuild the PoX payout deposit of the given reward cycle, unless
-    /// the reward cycle predates PoX-5.
-    ///
-    /// We rebuild it on every bitcoin block, since a reorg can change the
-    /// block that computed the reward set. If rebuilding fails, we log it
-    /// and keep watching the deposit that we last rebuilt.
-    #[tracing::instrument(skip_all, fields(%reward_cycle))]
-    async fn update_reward_cycle(&mut self, pox_info: &PoxInfo, reward_cycle: RewardCycle) {
-        // We're not in PoX-5 yet, so no need to watch for anything.
-        if self.pox_5.first_reward_cycle > reward_cycle {
-            return;
-        }
-
-        match self.find_payout_deposit(pox_info, reward_cycle).await {
+            &pox_info.epochs,
+            reward_cycle,
+        );
+        match result.await {
             Ok(monitored_deposit) => {
                 tracing::info!(
+                    %reward_cycle,
                     script_pubkey = %monitored_deposit.to_script_pubkey(),
                     "watching for PoX payouts of the reward cycle"
                 );
-                self.resolved.insert(reward_cycle, monitored_deposit);
+                store.add(monitored_deposit)?;
             }
             Err(error) => {
-                tracing::warn!(%error, "could not rebuild the PoX payout deposit");
+                tracing::warn!(%reward_cycle, %error, "could not rebuild the PoX payout deposit");
             }
         }
     }
 
-    /// Rebuild the PoX payout deposit of the given reward cycle.
-    ///
-    /// Stacks Core computes the reward set at the start of a block, before
-    /// the block's own transactions. So we read the `sbtc-registry`
-    /// contract as of the parent of the block that computed it.
-    async fn find_payout_deposit(
-        &self,
-        pox_info: &PoxInfo,
-        reward_cycle: RewardCycle,
-    ) -> Result<MonitoredDeposit, Error> {
-        let calculation_block = self
-            .client
-            .get_reward_set_calculation_block(reward_cycle)
-            .await?;
+    Ok(())
+}
 
-        // The calculation block's metadata does not include its parent, so
-        // we get that from the block's header.
-        let block_header = self
-            .client
-            .get_block_header(&calculation_block.block_id)
-            .await?;
-        let signer_data = self
-            .client
-            .get_sbtc_signer_data(&self.sbtc_registry, &block_header.parent_block_id)
-            .await?;
-        let version =
-            payout_deposit_version(&pox_info.epochs, calculation_block.bitcoin_block_height);
+/// Rebuild the PoX payout deposit of the given reward cycle.
+///
+/// Stacks Core computes the reward set at the start of a block, before the
+/// block's own transactions. So we read the `sbtc-registry` contract as of
+/// the parent of the block that computed it.
+#[tracing::instrument(skip_all, fields(%reward_cycle))]
+async fn find_payout_deposit(
+    client: &StacksClient,
+    pox_5_contract: &QualifiedContractIdentifier,
+    sbtc_registry: &QualifiedContractIdentifier,
+    epochs: &[PoxEpoch],
+    reward_cycle: RewardCycle,
+) -> Result<MonitoredDeposit, Error> {
+    let calculation_block = client
+        .get_reward_set_calculation_block(reward_cycle)
+        .await?;
 
-        pox_payout_deposit(reward_cycle, &self.pox_5.contract, version, signer_data)
-    }
+    // The calculation block's metadata does not include its parent, so we
+    // get that from the block's header.
+    let block_header = client.get_block_header(&calculation_block.block_id).await?;
+    let signer_data = client
+        .get_sbtc_signer_data(sbtc_registry, &block_header.parent_block_id)
+        .await?;
+    let version = payout_deposit_version(epochs, calculation_block.bitcoin_block_height);
+
+    pox_payout_deposit(reward_cycle, pox_5_contract, version, signer_data)
 }
 
 #[cfg(test)]
@@ -569,12 +532,11 @@ mod tests {
         format!(r#"{{"okay": true, "result": "0x{hex}"}}"#)
     }
 
-    /// Check that the watcher rebuilds the payout deposit of the current
-    /// reward cycle and puts it in the store, and that it does not look for
-    /// the previous reward cycle's deposit, since that cycle predates
-    /// PoX-5.
+    /// Check that we rebuild the payout deposit of the current reward cycle
+    /// and add it to the store, and that we do not look for the previous
+    /// reward cycle's deposit, since that cycle predates PoX-5.
     #[tokio::test]
-    async fn watcher_rebuilds_the_current_reward_cycle_deposit() {
+    async fn update_adds_the_current_reward_cycle_deposit() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let aggregate_key = public_key(1);
         let mut server = mockito::Server::new_async().await;
@@ -593,14 +555,12 @@ mod tests {
         let mocks = mock_calculation_block(&mut server, 5, 1, aggregate_key, 1).await;
 
         let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
-        let pox_info: PoxInfo = serde_json::from_str(&pox_info_body(5)).unwrap();
-        let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
         let store = Store::new_shared();
 
         // Hey look, there is nothing here yet.
         assert!(store.get_scripts().unwrap().is_empty());
 
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
 
         let expected_script_pubkey = stacks_core_v1_script_pubkey(aggregate_key, &pox_5_contract);
         assert_eq!(
@@ -623,10 +583,10 @@ mod tests {
         }
     }
 
-    /// Check that when we cannot get the calculation block, the watcher
-    /// watches nothing, and tries again on the next update.
+    /// Check that when we cannot get the calculation block, we add nothing
+    /// to the store, and try again on the next update.
     #[tokio::test]
-    async fn watcher_retries_when_the_calculation_block_is_missing() {
+    async fn update_retries_when_the_calculation_block_is_missing() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let aggregate_key = public_key(1);
         let mut server = mockito::Server::new_async().await;
@@ -652,12 +612,10 @@ mod tests {
             .await;
 
         let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
-        let pox_info: PoxInfo = serde_json::from_str(&pox_info_body(5)).unwrap();
-        let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
         let store = Store::new_shared();
 
         // The error is logged and the reward cycle is left unwatched.
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
         assert!(store.get_scripts().unwrap().is_empty());
         for mock in [calculation_mock, block_mock] {
             mock.assert_async().await;
@@ -666,7 +624,7 @@ mod tests {
 
         // The node now returns the block, so the next update uses it.
         let mocks = mock_calculation_block(&mut server, 5, 1, aggregate_key, 1).await;
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
 
         let script_pubkey = stacks_core_v1_script_pubkey(aggregate_key, &pox_5_contract);
         assert_eq!(store.get_scripts().unwrap(), vec![script_pubkey]);
@@ -676,11 +634,11 @@ mod tests {
         }
     }
 
-    /// Check that when the current reward cycle moves on, the watcher
-    /// stops watching the reward cycle that is now two cycles old, and
-    /// watches the previous and the new one.
+    /// Check that when the current reward cycle moves on, we add the new
+    /// reward cycle's deposit, and no longer rebuild the one that is now
+    /// two cycles old.
     #[tokio::test]
-    async fn watcher_moves_on_with_the_reward_cycle() {
+    async fn update_moves_on_with_the_reward_cycle() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let mut server = mockito::Server::new_async().await;
 
@@ -696,7 +654,7 @@ mod tests {
         let script_pubkey =
             |reward_cycle| stacks_core_v1_script_pubkey(public_key(reward_cycle), &pox_5_contract);
 
-        // In reward cycle 6, we watch reward cycles 5 and 6.
+        // In reward cycle 6, we rebuild reward cycles 5 and 6.
         let pox_mock = server
             .mock("GET", "/v2/pox")
             .with_body(pox_info_body(6))
@@ -704,10 +662,8 @@ mod tests {
             .create_async()
             .await;
         let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
-        let pox_info: PoxInfo = serde_json::from_str(&pox_info_body(5)).unwrap();
-        let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
         let store = Store::new_shared();
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
         pox_mock.assert_async().await;
         pox_mock.remove_async().await;
 
@@ -717,34 +673,33 @@ mod tests {
         expected.sort();
         assert_eq!(scripts, expected);
 
-        // In reward cycle 7, we drop reward cycle 5 and add 7.
+        // In reward cycle 7, we rebuild reward cycles 6 and 7. The deposit
+        // of reward cycle 5 stays in the store.
         let pox_mock = server
             .mock("GET", "/v2/pox")
             .with_body(pox_info_body(7))
             .expect(1)
             .create_async()
             .await;
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
         pox_mock.assert_async().await;
 
         let mut scripts = store.get_scripts().unwrap();
         scripts.sort();
-        let mut expected = vec![script_pubkey(6), script_pubkey(7)];
+        let mut expected = vec![script_pubkey(5), script_pubkey(6), script_pubkey(7)];
         expected.sort();
         assert_eq!(scripts, expected);
-        let reward_cycles: Vec<RewardCycle> = watcher.resolved.keys().copied().collect();
-        assert_eq!(reward_cycles, [RewardCycle::new(6), RewardCycle::new(7)]);
 
         for mock in mocks {
             mock.assert_async().await;
         }
     }
 
-    /// Check that the watcher follows a reorg of the block that computed
-    /// the reward set, and keeps watching the deposit that it last rebuilt
-    /// when rebuilding fails.
+    /// Check that after a reorg of the block that computed the reward set,
+    /// we add the deposit of the new block, and that a failure to rebuild
+    /// leaves the store as it was.
     #[tokio::test]
-    async fn watcher_follows_reorgs_of_the_calculation_block() {
+    async fn update_follows_reorgs_of_the_calculation_block() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let mut server = mockito::Server::new_async().await;
 
@@ -755,12 +710,10 @@ mod tests {
             .create_async()
             .await;
         let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
-        let pox_info: PoxInfo = serde_json::from_str(&pox_info_body(5)).unwrap();
-        let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
         let store = Store::new_shared();
 
         let mocks = mock_calculation_block(&mut server, 5, 1, public_key(1), 1).await;
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
 
         let forked_script_pubkey = stacks_core_v1_script_pubkey(public_key(1), &pox_5_contract);
         assert_eq!(
@@ -781,30 +734,37 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
 
-        assert_eq!(store.get_scripts().unwrap(), vec![forked_script_pubkey]);
+        assert_eq!(
+            store.get_scripts().unwrap(),
+            vec![forked_script_pubkey.clone()]
+        );
         failing_mock.assert_async().await;
         failing_mock.remove_async().await;
 
         // A different block computed the reward set, on top of a different
-        // signer set, so we replace the deposit.
+        // signer set, so we add its deposit.
         let mocks = mock_calculation_block(&mut server, 5, 2, public_key(2), 1).await;
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
 
         let script_pubkey = stacks_core_v1_script_pubkey(public_key(2), &pox_5_contract);
-        assert_eq!(store.get_scripts().unwrap(), vec![script_pubkey]);
+        let mut scripts = store.get_scripts().unwrap();
+        scripts.sort();
+        let mut expected = vec![forked_script_pubkey, script_pubkey];
+        expected.sort();
+        assert_eq!(scripts, expected);
         for mock in mocks {
             mock.assert_async().await;
         }
         pox_mock.assert_async().await;
     }
 
-    /// Check that the watcher picks the deposit script version from the
+    /// Check that we pick the deposit script version from the
     /// epoch of the block that computed each reward set, not from the
     /// current epoch.
     #[tokio::test]
-    async fn watcher_uses_the_epoch_of_the_calculation_block() {
+    async fn update_uses_the_epoch_of_the_calculation_block() {
         let pox_5_contract = boot_code_id(POX_5_NAME, false);
         let mut server = mockito::Server::new_async().await;
 
@@ -822,7 +782,6 @@ mod tests {
             { "epoch_id": "Epoch40", "start_height": 0 },
             { "epoch_id": V2_PAYOUT_EPOCH_ID, "start_height": 55 },
         ]);
-        let pox_info: PoxInfo = serde_json::from_value(body.clone()).unwrap();
         let pox_mock = server
             .mock("GET", "/v2/pox")
             .with_body(body.to_string())
@@ -831,9 +790,8 @@ mod tests {
             .await;
 
         let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
-        let mut watcher = PoxPayoutWatcher::new(client, &pox_info).unwrap();
         let store = Store::new_shared();
-        watcher.update(&store).await.unwrap();
+        update_pox_payout_deposits(&client, &store).await.unwrap();
 
         // The signer data that `signer_data_body` returns for reward
         // cycle 6, which we rebuild by hand as a v2 deposit.
@@ -867,19 +825,29 @@ mod tests {
         }
     }
 
-    /// Check that we refuse to create a watcher when the stacks node does
-    /// not report the PoX-5 contract or the sBTC registry contract, which
-    /// means it predates PoX-5.
+    /// Check that the update fails when the stacks node does not report the
+    /// PoX-5 contract or the sBTC registry contract, which means it
+    /// predates PoX-5.
     #[test_case("contract_versions", serde_json::json!([]); "no pox-5 contract")]
     #[test_case("pox_5_sbtc_registry_contract", serde_json::json!(""); "no sbtc registry")]
-    fn watcher_requires_a_pox_5_node(field: &str, value: serde_json::Value) {
+    #[tokio::test]
+    async fn update_requires_a_pox_5_node(field: &str, value: serde_json::Value) {
         let mut body: serde_json::Value = serde_json::from_str(&pox_info_body(5)).unwrap();
         body[field] = value;
-        let pox_info: PoxInfo = serde_json::from_value(body).unwrap();
-        let client = StacksClient::new("http://localhost:20443".parse().unwrap(), "").unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let pox_mock = server
+            .mock("GET", "/v2/pox")
+            .with_body(body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let client = StacksClient::new(server.url().parse().unwrap(), "").unwrap();
+        let store = Store::new_shared();
 
-        let result = PoxPayoutWatcher::new(client, &pox_info);
+        let result = update_pox_payout_deposits(&client, &store).await;
 
         std::assert_matches!(result, Err(Error::StacksNodeWithoutPox5));
+        assert!(store.get_scripts().unwrap().is_empty());
+        pox_mock.assert_async().await;
     }
 }
